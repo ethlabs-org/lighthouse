@@ -100,7 +100,7 @@ pub struct ValidatorClient {
         long,
         value_name = "MANIFEST",
         requires = "suggested_fee_recipient",
-        help = "Izar devnets only. Load the eth2-val-tools leanVM 0.25 validator package selected by this JSON manifest. Requires a local testnet with an Izar genesis state. Keep the keys and secrets directories beside the manifest, separate from validators-dir."
+        help = "Izar devnets only. Load the eth2-val-tools leanVM 0.25 validator package selected by this JSON manifest. Requires a local testnet with an Izar genesis state, or a Heze genesis state and a scheduled Izar fork, in which case the validators also need their BLS keys in validators-dir. Keep the keys and secrets directories beside the manifest, separate from validators-dir."
     )]
     pub izar_key_package: Option<PathBuf>,
 

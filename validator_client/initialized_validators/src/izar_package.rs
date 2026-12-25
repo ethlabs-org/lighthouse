@@ -3,6 +3,7 @@
 //! Sparse records are indexed by ERC-8517 account, not by validator index.
 use super::{InitializedValidators, get_lockfile_path};
 use account_utils::read_password;
+use bls::PublicKeyBytes;
 use eth2_keystore::PqKeystore;
 use lockfile::Lockfile;
 use serde::Deserialize;
@@ -13,7 +14,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
-use types::{BeaconState, ChainSpec, EthSpec, ForkName, xmss_deposit_pubkey};
+use tracing::warn;
+use types::{
+    BeaconState, ChainSpec, EthSpec, ForkName, VrfRoot, XmssPublicKey, xmss_deposit_pubkey,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +30,81 @@ struct Manifest {
 struct Windows {
     xmss: RangeInclusive<u32>,
     vrf: RangeInclusive<u32>,
+}
+
+/// The validator that an XMSS key signs for, as the genesis state has it.
+struct Registered {
+    index: usize,
+    vrf_root: VrfRoot,
+    /// The public key that the client knows the validator by. A validator that starts before Izar
+    /// keeps its BLS public key, so that its two keys share one slashing protection history.
+    voting_pubkey: PublicKeyBytes,
+}
+
+/// The validators of `genesis` by the deposit encoding of their XMSS public keys: those of the
+/// registry of an Izar state, or the PQ registrations of a Heze state.
+fn registered_keys<E: EthSpec>(
+    genesis: &BeaconState<E>,
+) -> Result<HashMap<PublicKeyBytes, Registered>, String> {
+    let mut registry = HashMap::with_capacity(genesis.validators().len());
+    let mut insert = |name, registered| match registry.insert(name, registered) {
+        Some(_) => Err("Duplicate XMSS key in genesis".to_string()),
+        None => Ok(()),
+    };
+    if genesis.fork_name_unchecked().izar_enabled() {
+        for index in 0..genesis.validators().len() {
+            let key = genesis
+                .get_validator_xmss_pubkey(index)
+                .map_err(|e| format!("Invalid XMSS key at {index}: {e:?}"))?;
+            let vrf_root = genesis
+                .get_validator_vrf_root(index)
+                .map_err(|e| format!("Invalid VRF root at {index}: {e:?}"))?;
+            let voting_pubkey = xmss_deposit_pubkey(&key);
+            insert(
+                voting_pubkey,
+                Registered {
+                    index,
+                    vrf_root,
+                    voting_pubkey,
+                },
+            )?;
+        }
+    } else {
+        let registrations = genesis
+            .validator_pq_registrations()
+            .map_err(|e| format!("Invalid genesis registrations: {e:?}"))?;
+        for registration in registrations {
+            // A consolidation has no key.
+            if registration.target_index != registration.validator_index {
+                continue;
+            }
+            let index = registration.validator_index as usize;
+            let (key, vrf_root) = registration
+                .pq_data
+                .split_first_chunk::<40>()
+                .ok_or("Invalid PQ data in genesis")?;
+            insert(
+                xmss_deposit_pubkey(&XmssPublicKey::from(*key)),
+                Registered {
+                    index,
+                    vrf_root: VrfRoot::from_slice(vrf_root),
+                    voting_pubkey: bls_pubkey(genesis, index)?,
+                },
+            )?;
+        }
+    }
+    Ok(registry)
+}
+
+fn bls_pubkey<E: EthSpec>(
+    genesis: &BeaconState<E>,
+    index: usize,
+) -> Result<PublicKeyBytes, String> {
+    genesis
+        .validators()
+        .get(index)
+        .map(|validator| validator.pubkey)
+        .ok_or_else(|| format!("No validator {index} in genesis"))
 }
 
 fn window(value: &str) -> Result<RangeInclusive<u32>, String> {
@@ -94,11 +173,15 @@ impl InitializedValidators {
         genesis: &BeaconState<E>,
         spec: &ChainSpec,
     ) -> Result<Self, String> {
+        let genesis_fork = genesis.fork_name_unchecked();
         if genesis.slot() != spec.genesis_slot
-            || genesis.fork_name_unchecked() != ForkName::Izar
-            || spec.fork_name_at_slot::<E>(spec.genesis_slot) != ForkName::Izar
+            || !genesis_fork.heze_enabled()
+            || spec.fork_name_at_slot::<E>(spec.genesis_slot) != genesis_fork
+            || !spec.is_izar_scheduled()
         {
-            return Err("Izar packages require an Izar genesis".into());
+            return Err(
+                "Izar packages require a Heze or Izar genesis, and a scheduled Izar".into(),
+            );
         }
         let dir = manifest.parent().ok_or("Missing manifest directory")?;
         let metadata: Manifest = serde_json::from_reader(
@@ -106,21 +189,7 @@ impl InitializedValidators {
         )
         .map_err(|e| format!("Parsing Izar manifest: {e}"))?;
         let windows = metadata.windows()?;
-        let mut registry = HashMap::with_capacity(genesis.validators().len());
-        for index in 0..genesis.validators().len() {
-            let key = genesis
-                .get_validator_xmss_pubkey(index)
-                .map_err(|e| format!("Invalid XMSS key at {index}: {e:?}"))?;
-            let root = genesis
-                .get_validator_vrf_root(index)
-                .map_err(|e| format!("Invalid VRF root at {index}: {e:?}"))?;
-            if registry
-                .insert(xmss_deposit_pubkey(&key), (index, root))
-                .is_some()
-            {
-                return Err("Duplicate XMSS key in genesis".into());
-            }
-        }
+        let mut registry = registered_keys(genesis)?;
         let mut count = 0;
         for entry in
             fs::read_dir(dir.join("keys")).map_err(|e| format!("Reading Izar keys: {e}"))?
@@ -146,10 +215,31 @@ impl InitializedValidators {
                 .account_index()
                 .ok_or("Izar package requires an ERC-8517 account path")?;
             let pubkey = identity.deposit_pubkey();
-            let &(index, root) = registry
+            let binding = record(manifest, "bin", account, 80)?;
+            if genesis_fork == ForkName::Heze && !registry.contains_key(&pubkey) {
+                // The key can still be registered before the upgrade. Until then the genesis
+                // state cannot confirm whose key it is: the accounts of a mnemonic are in the
+                // order of its validators.
+                let index = account as usize;
+                warn!(%key, index, "Izar key is not registered in the genesis state");
+                registry.insert(
+                    pubkey,
+                    Registered {
+                        index,
+                        vrf_root: VrfRoot::from_slice(
+                            binding.get(40..).ok_or("Short Izar key record")?,
+                        ),
+                        voting_pubkey: bls_pubkey(genesis, index)?,
+                    },
+                );
+            }
+            let &Registered {
+                index,
+                vrf_root: root,
+                voting_pubkey,
+            } = registry
                 .get(&pubkey)
                 .ok_or_else(|| format!("Unregistered Izar key {key}"))?;
-            let binding = record(manifest, "bin", account, 80)?;
             if !binding.starts_with(key.as_bytes()) || !binding.ends_with(&root.0) {
                 return Err(format!(
                     "Izar key package disagrees with genesis for account {account}"
@@ -168,7 +258,7 @@ impl InitializedValidators {
                 windows.xmss.clone(),
                 windows.vrf.clone(),
                 spec.deposit_chain_id,
-                |pk| registry.get(pk).map(|(_, root)| *root),
+                |pk| registry.get(pk).map(|registered| registered.vrf_root),
             )
             .map_err(|e| format!("Izar signer for {key}: {e:?}"))?;
             let xmss = record(manifest, "xmss", account, windows.xmss_record_len())?;
@@ -182,9 +272,9 @@ impl InitializedValidators {
             signer
                 .load_registered_vrf_cache(cache)
                 .map_err(|_| format!("Invalid VRF cache for {key}"))?;
-            self.set_pq_signer(pubkey, Arc::new(signer))
+            self.set_pq_signer(voting_pubkey, Arc::new(signer))
                 .map_err(|e| format!("Registering {key}: {e:?}"))?;
-            self.set_index(&pubkey, index as u64);
+            self.set_index(&voting_pubkey, index as u64);
             self.izar_locks.push(lock);
             count += 1;
         }

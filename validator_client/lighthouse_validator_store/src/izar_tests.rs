@@ -1173,3 +1173,84 @@ async fn external_izar_signing_restart() {
         }
     }
 }
+
+/// A validator with a BLS key and an XMSS key signs with the key of the epoch of its
+/// vote.
+#[tokio::test]
+async fn a_validator_keeps_signing_across_the_izar_upgrade() {
+    use account_utils::eth2_keystore::KeystoreBuilder;
+    use account_utils::validator_definitions::PasswordStorage;
+    use bls::Keypair;
+
+    let fork_epoch = Epoch::new(1);
+    let fork_slot = fork_epoch.start_slot(E::slots_per_epoch()).as_u64();
+    let mut spec = ForkName::Heze.make_genesis_spec(E::default_spec());
+    spec.izar_fork_epoch = Some(fork_epoch);
+    let harness = harness_with(spec, vec![], None).await;
+    let store = &harness.store;
+
+    let keypair = Keypair::random();
+    let validator = PublicKeyBytes::from(&keypair.pk);
+    let keystore_path = harness._validator_dir.path().join("keystore.json");
+    KeystoreBuilder::new(&keypair, b"password", String::new())
+        .unwrap()
+        .build()
+        .unwrap()
+        .to_json_writer(std::fs::File::create(&keystore_path).unwrap())
+        .unwrap();
+    store
+        .add_validator_keystore(
+            keystore_path,
+            PasswordStorage::ValidatorDefinitions("password".to_string().into()),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let signer = new_signer(1);
+    store
+        .initialized_validators()
+        .write()
+        .set_pq_signer(validator, signer.clone())
+        .unwrap();
+    store.start_izar_leaf_counters(Some(FIRST_LEAF)).unwrap();
+
+    // The last Heze slot.
+    store.slot_clock.set_slot(fork_slot - 1);
+    let data = attestation_data(fork_slot - 1, 1);
+    let attestations = store
+        .sign_attestations(vec![attestation_to_sign(validator, data.clone())])
+        .map(|batch| batch.unwrap())
+        .concat()
+        .await;
+    let [attestation] = attestations.as_slice() else {
+        panic!("the vote of the last Heze slot is signed");
+    };
+    let signing_root = data.signing_root(harness.domain(Domain::BeaconAttester, data.target.epoch));
+    assert!(
+        attestation
+            .signature
+            .fast_aggregate_verify(signing_root, &[&keypair.pk])
+    );
+
+    // The first Izar slot.
+    store.slot_clock.set_slot(fork_slot);
+    let data = attestation_data(fork_slot, 1);
+    let attestations = harness
+        .sign_attestations(vec![attestation_to_sign(validator, data.clone())])
+        .await;
+    let [attestation] = attestations.as_slice() else {
+        panic!("the vote of the first Izar slot is signed");
+    };
+    let signing_root = data.signing_root(harness.domain(Domain::BeaconAttester, fork_epoch));
+    assert!(xmss_verify(
+        &signer.xmss_public_key(),
+        signing_root,
+        &attestation.signature
+    ));
+}
