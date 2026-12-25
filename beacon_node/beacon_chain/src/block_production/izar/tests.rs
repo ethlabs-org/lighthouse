@@ -8,6 +8,8 @@ use types::{
     xmss_sign,
 };
 type E = MinimalEthSpec;
+mod late_registration;
+
 type H = BeaconChainHarness<EphemeralHarnessType<E>>;
 
 /// Commit to deterministic leaves for the first 256 slots and use zero sibling roots above them.
@@ -885,12 +887,13 @@ async fn orbit_telemetry_observes_native_packing_and_verification() {
     }
 }
 
+const VALIDATORS: usize = 32;
+
 /// A chain that starts at Heze with BLS keys crosses the upgrade: the first Izar blocks build on
 /// Heze payloads and are signed with the XMSS keys that the validators registered.
 #[tokio::test]
 async fn block_production_across_the_upgrade() {
     use types::{Epoch, ValidatorPqRegistration};
-    const VALIDATORS: usize = 32;
     /// The last validator does not register, so the upgrade exits it.
     const REGISTERED: usize = VALIDATORS - 1;
 
