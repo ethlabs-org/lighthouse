@@ -47,6 +47,31 @@ fn operations_proposer_slashing() {
 }
 
 #[test]
+fn operations_proposer_slashing_izar() {
+    OperationsHandler::<Spec, ProposerSlashingIzar>::default().run();
+}
+
+#[test]
+fn operations_execution_payload_bid_izar() {
+    OperationsHandler::<Spec, SignedExecutionPayloadBidIzar<_>>::default().run();
+}
+
+#[test]
+fn operations_randao_izar() {
+    OperationsHandler::<Spec, RandaoIzar<_>>::default().run();
+}
+
+#[test]
+fn operations_validator_pq_registration_requests() {
+    OperationsHandler::<Spec, ValidatorPqRegistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_builder_pq_registration_requests() {
+    OperationsHandler::<Spec, BuilderPqRegistrationRequest>::default().run();
+}
+
+#[test]
 fn operations_attester_slashing() {
     OperationsHandler::<Spec, AttesterSlashing<_>>::default().run();
 }
@@ -844,6 +869,11 @@ fn fork_choice_on_payload_attestation_message() {
 #[test]
 fn fork_choice_payload_timeliness() {
     ForkChoiceHandler::<Spec>::new("payload_timeliness").run();
+}
+
+#[test]
+fn fork_choice_payload_boost() {
+    ForkChoiceHandler::<Spec>::new("payload_boost").run();
 }
 
 #[test]

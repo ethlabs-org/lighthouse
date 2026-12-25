@@ -8,6 +8,19 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use types::{BeaconState, EthSpec, ForkName};
 
+/// The runners that cover Heze and Izar.
+const HEZE_AND_IZAR_RUNNERS: &[&str] = &[
+    "epoch_processing",
+    "finality",
+    "fork",
+    "fork_choice",
+    "operations",
+    "random",
+    "rewards",
+    "sanity",
+    "transition",
+];
+
 pub trait Handler {
     type Case: Case + LoadCase;
 
@@ -45,9 +58,8 @@ pub trait Handler {
 
     fn run(&self) {
         for fork_name in ForkName::list_all() {
-            // TODO(heze): remove this skip once Heze spec test vectors are published in
-            // consensus-spec-tests. Izar has no spec test vectors yet either.
-            if fork_name == ForkName::Heze || fork_name == ForkName::Izar {
+            // TODO(izar): enable the remaining runners for Heze and Izar.
+            if fork_name.heze_enabled() && !HEZE_AND_IZAR_RUNNERS.contains(&Self::runner_name()) {
                 continue;
             }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
@@ -723,6 +735,16 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceHandler<E> {
 
         // Deposit tests exist only for Electra and later.
         if self.handler_name == "deposit_with_reorg" && !fork_name.electra_enabled() {
+            return false;
+        }
+
+        // Izar has no `deposit_with_reorg` tests.
+        if self.handler_name == "deposit_with_reorg" && fork_name.izar_enabled() {
+            return false;
+        }
+
+        // The payload boost is new in Izar.
+        if self.handler_name == "payload_boost" && !fork_name.izar_enabled() {
             return false;
         }
 

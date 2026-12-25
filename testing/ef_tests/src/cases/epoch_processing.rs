@@ -24,7 +24,7 @@ use state_processing::per_epoch_processing::{
     resets::{process_eth1_data_reset, process_randao_mixes_reset, process_slashings_reset},
 };
 use std::marker::PhantomData;
-use types::BeaconState;
+use types::{BeaconState, RelativeEpoch};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Metadata {
@@ -407,8 +407,14 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
         if T::name() == "attesting_set_update" {
             return fork_name.izar_enabled();
         }
+        if fork_name.heze_enabled() && T::name() == "eth1_data_reset" {
+            return false;
+        }
         if fork_name.izar_enabled()
-            && matches!(T::name(), "sync_committee_updates" | "eth1_data_reset")
+            && matches!(
+                T::name(),
+                "sync_committee_updates" | "pending_consolidations"
+            )
         {
             return false;
         }
@@ -461,7 +467,16 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
         let mut pre_state = self.pre.clone();
 
         // Processing requires the committee caches.
-        pre_state.build_all_committee_caches(spec).unwrap();
+        if fork_name.izar_enabled() && T::name() == "ptc_window" {
+            // The attesting set update before this step replaced the set of the previous epoch.
+            for relative_epoch in [RelativeEpoch::Current, RelativeEpoch::Next] {
+                pre_state
+                    .build_committee_cache(relative_epoch, spec)
+                    .unwrap();
+            }
+        } else {
+            pre_state.build_all_committee_caches(spec).unwrap();
+        }
 
         // Proposer index computation (e.g. proposer lookahead) requires the slashings cache post-Gloas
         pre_state.build_slashings_cache().unwrap();

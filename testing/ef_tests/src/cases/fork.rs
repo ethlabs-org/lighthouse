@@ -61,7 +61,12 @@ impl<E: EthSpec> Case for ForkTest<E> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         let mut result_state = self.pre.clone();
         let mut expected = Some(self.post.clone());
-        let spec = &fork_name.make_genesis_spec(E::default_spec());
+        let mut spec = fork_name.make_genesis_spec(E::default_spec());
+        if fork_name == ForkName::Izar {
+            // The upgrade computes the shuffling of its own epoch.
+            spec.izar_fork_epoch = Some(self.pre.current_epoch());
+        }
+        let spec = &spec;
 
         let mut result = match fork_name {
             ForkName::Base => panic!("phase0 not supported"),

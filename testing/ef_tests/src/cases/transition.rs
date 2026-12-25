@@ -1,4 +1,5 @@
 use super::*;
+use crate::bls_setting::BlsSetting;
 use crate::case_result::compare_beacon_state_results_without_caches;
 use crate::decode::{ssz_decode_file_with, ssz_decode_state, yaml_decode_file};
 use serde::Deserialize;
@@ -15,6 +16,7 @@ pub struct Metadata {
     pub fork_epoch: Epoch,
     pub fork_block: Option<usize>,
     pub blocks_count: usize,
+    pub bls_setting: Option<BlsSetting>,
 }
 
 #[derive(Debug)]
@@ -95,6 +97,7 @@ impl<E: EthSpec> LoadCase for TransitionTest<E> {
                 spec.electra_fork_epoch = Some(Epoch::new(0));
                 spec.fulu_fork_epoch = Some(Epoch::new(0));
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
+                spec.heze_fork_epoch = Some(Epoch::new(0));
                 spec.izar_fork_epoch = Some(metadata.fork_epoch);
             }
         }
@@ -142,6 +145,15 @@ impl<E: EthSpec> Case for TransitionTest<E> {
         let spec = &self.spec;
         let mut processed_blocks = 0;
 
+        // The signatures of a case that requires them to be ignored are not valid.
+        let signature_strategy = match self.metadata.bls_setting {
+            Some(BlsSetting::Ignored) => BlockSignatureStrategy::NoVerification,
+            _ => BlockSignatureStrategy::VerifyBulk,
+        };
+
+        // Processing requires the epoch cache.
+        state.build_caches(spec).unwrap();
+
         let mut result: Result<_, String> = self
             .blocks
             .iter()
@@ -156,7 +168,7 @@ impl<E: EthSpec> Case for TransitionTest<E> {
                 per_block_processing(
                     &mut state,
                     block,
-                    BlockSignatureStrategy::VerifyBulk,
+                    signature_strategy,
                     VerifyBlockRoot::True,
                     &mut ctxt,
                     spec,
