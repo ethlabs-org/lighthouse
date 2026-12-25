@@ -408,6 +408,8 @@ pub struct IzarPreset {
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_attester_slashings_izar: u64,
     #[serde(with = "serde_utils::quoted_u64")]
+    pub max_pending_deposits_per_epoch_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
     pub max_effective_balance_izar: u64,
 }
 
@@ -424,6 +426,7 @@ impl IzarPreset {
             max_orbit_attestation_signatures_per_block: spec
                 .max_orbit_attestation_signatures_per_block,
             max_attester_slashings_izar: E::max_attester_slashings_izar() as u64,
+            max_pending_deposits_per_epoch_izar: E::max_pending_deposits_per_epoch_izar() as u64,
             max_effective_balance_izar: spec.max_effective_balance_izar,
         }
     }

@@ -445,6 +445,11 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
             return false;
         }
 
+        // [Modified in Izar] Pending deposits consume no churn.
+        if fork_name.izar_enabled() && T::name() == "pending_deposits_churn" {
+            return false;
+        }
+
         if !fork_name.fulu_enabled() && T::name() == "proposer_lookahead" {
             return false;
         }

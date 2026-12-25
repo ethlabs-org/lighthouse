@@ -194,6 +194,7 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     type AttestingSetLimit: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxAttestationsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxAttesterSlashingsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxPendingDepositsPerEpochIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
 
     fn default_spec() -> ChainSpec;
 
@@ -499,6 +500,11 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::MaxAttesterSlashingsIzar::to_usize()
     }
 
+    /// Returns the `MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR` constant for this specification.
+    fn max_pending_deposits_per_epoch_izar() -> usize {
+        Self::MaxPendingDepositsPerEpochIzar::to_usize()
+    }
+
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE` constant for this specification.
     fn max_signed_aggregate_and_proof_size() -> usize;
 
@@ -593,6 +599,7 @@ macro_rules! preset_types {
         type AttestingSetLimit = U<{ $spec::ATTESTING_SET_LIMIT }>;
         type MaxAttestationsIzar = U<{ $spec::MAX_ATTESTATIONS_IZAR }>;
         type MaxAttesterSlashingsIzar = U<{ $spec::MAX_ATTESTER_SLASHINGS_IZAR }>;
+        type MaxPendingDepositsPerEpochIzar = U<{ $spec::MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR }>;
     };
 }
 

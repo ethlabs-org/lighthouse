@@ -9,9 +9,9 @@ use std::mem;
 use types::{
     Address, AttestingSet, BeaconState, BeaconStateError as Error, BeaconStateHeze,
     BeaconStateIzar, Builder, BuilderPendingPayment, BuilderPendingWithdrawal, ChainSpec, Epoch,
-    EthSpec, Fork, ForkName, Hash256, PendingDeposit, PendingPartialWithdrawal, Slot, Validator,
+    EthSpec, Fork, ForkName, Hash256, PendingPartialWithdrawal, Slot, Validator,
     ValidatorPqRegistration, VrfRoot, XmssPublicKey, compute_legacy_vrf_root,
-    compute_legacy_xmss_pubkey, is_legacy_pubkey, xmss_deposit_pubkey,
+    compute_legacy_xmss_pubkey, legacy_deposit_xmss_pubkey, xmss_deposit_pubkey,
 };
 
 /// Transform a `Heze` state into an `Izar` state.
@@ -44,9 +44,9 @@ pub fn upgrade_state_to_izar<E: EthSpec>(
 
     let mut registry = Registry::upgrade::<E>(pre, spec)?;
     registry.process_consolidations::<E>(pre, epoch, spec)?;
-    let pending_deposits = registry.upgrade_pending_deposits::<E>(pre)?;
     let pending_partial_withdrawals = registry.retain_pending_partial_withdrawals::<E>(pre)?;
     registry.initiate_legacy_validator_exits(epoch, spec)?;
+    let new_validators = registry.process_legacy_deposits::<E>(pre, epoch, spec)?;
     registry.update_effective_balances(spec)?;
     let builders = upgrade_builders(pre, epoch, builder_payment_quorum, spec)?;
 
@@ -87,15 +87,24 @@ pub fn upgrade_state_to_izar<E: EthSpec>(
         // Slashings
         slashings: pre.slashings.clone(),
         // Participation
-        previous_epoch_participation: mem::take(&mut pre.previous_epoch_participation),
-        current_epoch_participation: mem::take(&mut pre.current_epoch_participation),
+        previous_epoch_participation: with_new_validators(
+            mem::take(&mut pre.previous_epoch_participation),
+            new_validators,
+        )?,
+        current_epoch_participation: with_new_validators(
+            mem::take(&mut pre.current_epoch_participation),
+            new_validators,
+        )?,
         // Finality
         justification_bits: pre.justification_bits.clone(),
         previous_justified_checkpoint: pre.previous_justified_checkpoint,
         current_justified_checkpoint: pre.current_justified_checkpoint,
         finalized_checkpoint: pre.finalized_checkpoint,
         // Inactivity
-        inactivity_scores: mem::take(&mut pre.inactivity_scores),
+        inactivity_scores: with_new_validators(
+            mem::take(&mut pre.inactivity_scores),
+            new_validators,
+        )?,
         // Execution Bid
         latest_execution_payload_bid: pre.latest_execution_payload_bid.clone(),
         // Capella
@@ -103,12 +112,13 @@ pub fn upgrade_state_to_izar<E: EthSpec>(
         next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
         historical_summaries: pre.historical_summaries.clone(),
         // Electra
-        deposit_balance_to_consume: pre.deposit_balance_to_consume,
+        // [Modified in Izar:EIP8558] The queue holds late registrations only, which use no churn.
+        deposit_balance_to_consume: 0,
         exit_balance_to_consume: pre.exit_balance_to_consume,
         earliest_exit_epoch: pre.earliest_exit_epoch,
         consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
         earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
-        pending_deposits: ProgressiveList::try_from_iter(pending_deposits)?,
+        pending_deposits: ProgressiveList::default(),
         pending_partial_withdrawals: ProgressiveList::try_from_iter(pending_partial_withdrawals)?,
         // `process_consolidations` applied or dropped every pending consolidation.
         pending_consolidations: ProgressiveList::default(),
@@ -290,27 +300,50 @@ impl Registry {
         Ok(())
     }
 
-    /// The spec's `process_legacy_deposits`: the pending deposits, which name the validators of
-    /// the registry by their new keys.
-    fn upgrade_pending_deposits<E: EthSpec>(
-        &self,
+    /// The spec's `process_legacy_deposits`: a pending deposit tops up the validator with its BLS
+    /// public key, or creates an exited validator, which refunds it, with a key derived from its
+    /// public key and withdrawal credentials. A later deposit for that key tops it up. A deposit
+    /// with BLS withdrawal credentials cannot be refunded and is dropped. Returns the number of
+    /// validators created.
+    fn process_legacy_deposits<E: EthSpec>(
+        &mut self,
         pre: &BeaconStateHeze<E>,
-    ) -> Result<Vec<PendingDeposit>, Error> {
-        let mut pending_deposits = Vec::with_capacity(pre.pending_deposits.len());
+        epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<usize, Error> {
+        let withdrawable_epoch = epoch.safe_add(spec.min_validator_withdrawability_delay)?;
+        let mut new_pubkey_to_index = HashMap::<XmssPublicKey, usize>::new();
         for deposit in pre.pending_deposits.iter() {
-            let pubkey = if let Some(index) = pre.pubkey_cache.get(&deposit.pubkey) {
-                self.validator(index)?.pubkey
-            } else if is_legacy_pubkey(&deposit.pubkey) {
-                deposit.pubkey
-            } else {
+            if let Some(index) = pre.pubkey_cache.get(&deposit.pubkey) {
+                self.balance_mut(index)?.safe_add_assign(deposit.amount)?;
                 continue;
-            };
-            pending_deposits.push(PendingDeposit {
-                pubkey,
-                ..deposit.clone()
-            });
+            }
+            if deposit.withdrawal_credentials.as_slice().first()
+                == Some(&spec.bls_withdrawal_prefix_byte)
+            {
+                continue;
+            }
+            let pubkey =
+                legacy_deposit_xmss_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials);
+            if let Some(&index) = new_pubkey_to_index.get(&pubkey) {
+                self.balance_mut(index)?.safe_add_assign(deposit.amount)?;
+                continue;
+            }
+            new_pubkey_to_index.insert(pubkey, self.validators.len());
+            let mut validator = Validator::from_deposit(
+                xmss_deposit_pubkey(&pubkey),
+                deposit.withdrawal_credentials,
+                deposit.amount,
+                ForkName::Izar,
+                spec,
+            );
+            validator.vrf_root = compute_legacy_vrf_root(&deposit.pubkey);
+            validator.exit_epoch = epoch;
+            validator.withdrawable_epoch = withdrawable_epoch;
+            self.validators.push(validator);
+            self.balances.push(deposit.amount);
         }
-        Ok(pending_deposits)
+        Ok(new_pubkey_to_index.len())
     }
 
     /// The spec's `process_legacy_partial_withdrawals`: the pending partial withdrawals without
@@ -402,6 +435,17 @@ impl Registry {
             .copied()
             .ok_or(Error::UnknownValidator(index))
     }
+}
+
+/// `list` with a zero entry for each of `count` validators that the upgrade created.
+fn with_new_validators<T: milhouse::Value + Default>(
+    mut list: ProgressiveList<T>,
+    count: usize,
+) -> Result<ProgressiveList<T>, Error> {
+    for _ in 0..count {
+        list.push(T::default())?;
+    }
+    Ok(list)
 }
 
 /// The validator registrations whose latest write is at or before the finalized slot. Only these

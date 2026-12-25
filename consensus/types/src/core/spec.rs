@@ -80,6 +80,7 @@ macro_rules! all_spec_consts {
             ATTESTING_SET_LIMIT = 16384,
             MAX_ATTESTATIONS_IZAR = 16,
             MAX_ATTESTER_SLASHINGS_IZAR = 64,
+            MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR = 128,
         );
     };
 }
@@ -140,6 +141,7 @@ define_spec!(MinimalEthSpec, {
     MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16,
     PTC_SIZE_IZAR = 8,
     MAX_ATTESTER_SLASHINGS_IZAR = 32,
+    MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR = 32,
 });
 
 define_spec!(GnosisEthSpec, {

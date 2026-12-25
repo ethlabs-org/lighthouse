@@ -6,53 +6,24 @@ use int_to_bytes::int_to_bytes8;
 use safe_arith::SafeArith;
 use types::{
     AttestingSet, BeaconState, BeaconStateError, ChainSpec, Domain, Epoch, EthSpec, Hash256,
-    PendingDeposit, compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey,
-    xmss_deposit_pubkey,
+    PendingDeposit, VrfRoot, pubkey_xmss_bytes,
 };
 
-/// The spec's `apply_pending_deposit` of Izar (EIP-8530). Returns the index of the validator, if
-/// one is created.
-///
-/// A deposit names its validator by an XMSS public key: the one after `XMSS_DEPOSIT_PREFIX`,
-/// or the key derived from the BLS public key that it carries and its withdrawal credentials.
-/// A deposit for a validator of the registry tops it up. Any other creates the validator, with
-/// the VRF root of the deposit's signature field or the legacy one, unless it has BLS
-/// withdrawal credentials (EIP-8365); a validator that a BLS public key names is exited at once
-/// without consuming exit churn. No deposit signature is verified.
+/// Applies a pending deposit in the spec's `process_pending_deposits` of Izar: creates the
+/// validator of a late registration, with the XMSS public key after `XMSS_DEPOSIT_PREFIX` and the
+/// VRF root in the first 40 bytes of the signature field, and returns its index.
 pub fn apply_pending_deposit_izar<E: EthSpec>(
     state: &mut BeaconState<E>,
     deposit: &PendingDeposit,
     spec: &ChainSpec,
-) -> Result<Option<usize>, Error> {
-    let xmss_pubkey = compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials);
-    if let Some(validator_index) = state.get_validator_index(&xmss_deposit_pubkey(&xmss_pubkey))? {
-        state
-            .get_balance_mut(validator_index)?
-            .safe_add_assign(deposit.amount)?;
-        return Ok(None);
-    }
-
-    if deposit.withdrawal_credentials.as_slice().first() == Some(&spec.bls_withdrawal_prefix_byte) {
-        return Ok(None);
-    }
-
-    let validator_index = state.add_izar_validator_to_registry(
-        &xmss_pubkey,
-        compute_deposit_vrf_root(&deposit.pubkey, &deposit.signature),
+) -> Result<usize, Error> {
+    Ok(state.add_izar_validator_to_registry(
+        &pubkey_xmss_bytes(&deposit.pubkey),
+        VrfRoot::from_slice(&deposit.signature.serialize()[..40]),
         deposit.withdrawal_credentials,
         deposit.amount,
         spec,
-    )?;
-
-    if is_legacy_pubkey(&deposit.pubkey) {
-        let current_epoch = state.current_epoch();
-        let validator = state.get_validator_mut(validator_index)?;
-        validator.exit_epoch = current_epoch;
-        validator.withdrawable_epoch =
-            current_epoch.safe_add(spec.min_validator_withdrawability_delay)?;
-    }
-
-    Ok(Some(validator_index))
+    )?)
 }
 
 /// The rank of a validator for the core of an epoch, lowest first (the spec's `get_core_rank`):
@@ -346,41 +317,32 @@ mod tests {
     }
 
     #[test]
-    fn deposit_creates_once_and_top_up_preserves_address_threshold_and_vrf_root() {
-        use types::{Address, Slot, XmssPublicKey};
+    fn deposit_creates_the_validator_of_a_late_registration() {
+        use types::{Address, Slot, XmssPublicKey, xmss_deposit_pubkey};
         let (mut state, spec) = fixture(std::iter::empty());
-        let mut deposit = PendingDeposit {
+        let mut withdrawal_credentials = Hash256::ZERO;
+        withdrawal_credentials[0] = 2;
+        withdrawal_credentials[1] = 64;
+        withdrawal_credentials[12..].fill(4);
+        let deposit = PendingDeposit {
             pubkey: xmss_deposit_pubkey(&XmssPublicKey::from([3; 40])),
-            withdrawal_credentials: Hash256::ZERO,
+            withdrawal_credentials,
             signature: bls::SignatureBytes::deserialize(&[9; 96]).unwrap(),
-            amount: 40 * ETH,
+            amount: 80 * ETH,
             slot: Slot::new(0),
         };
-        assert!(
-            apply_pending_deposit_izar(&mut state, &deposit, &spec)
-                .unwrap()
-                .is_none()
-        );
-        deposit.withdrawal_credentials[0] = 2;
-        deposit.withdrawal_credentials[1] = 64;
-        deposit.withdrawal_credentials[12..].fill(4);
         assert_eq!(
             apply_pending_deposit_izar(&mut state, &deposit, &spec).unwrap(),
-            Some(0)
-        );
-        deposit.signature = bls::SignatureBytes::empty();
-        deposit.withdrawal_credentials = Hash256::ZERO;
-        assert!(
-            apply_pending_deposit_izar(&mut state, &deposit, &spec)
-                .unwrap()
-                .is_none()
+            0
         );
         let v = state.get_validator(0).unwrap();
-        assert_eq!(state.validators().len(), 1);
+        assert_eq!(v.pubkey, deposit.pubkey);
         assert_eq!(state.get_balance(0).unwrap(), 80 * ETH);
+        assert_eq!(v.effective_balance, 64 * ETH);
         assert_eq!(v.execution_address, Address::repeat_byte(4));
         assert_eq!(v.max_effective_balance, 64 * ETH);
         assert_eq!(v.vrf_root, types::VrfRoot::repeat_byte(9));
+        assert_eq!(v.exit_epoch, spec.far_future_epoch);
     }
 
     #[test]

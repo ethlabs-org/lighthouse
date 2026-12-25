@@ -9,9 +9,8 @@ pub use registrations::{BuilderPqRegistration, ValidatorPqRegistration};
 pub use requests::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest};
 mod signatures;
 pub use keys::{
-    compute_deposit_pubkey, compute_deposit_vrf_root, compute_legacy_vrf_root,
-    compute_legacy_xmss_pubkey, deposit_xmss_pubkey, is_legacy_pubkey, pubkey_xmss_bytes,
-    xmss_deposit_pubkey,
+    compute_legacy_vrf_root, compute_legacy_xmss_pubkey, deposit_xmss_pubkey, is_legacy_pubkey,
+    legacy_deposit_xmss_pubkey, pubkey_xmss_bytes, xmss_deposit_pubkey,
 };
 mod vrf;
 

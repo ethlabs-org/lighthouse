@@ -19,7 +19,6 @@ use state_processing::{
         VerifyBlockRoot, VerifySignatures,
         errors::BlockProcessingError,
         izar::{
-            process_builder_deposit_request_izar, process_deposit_request_izar,
             process_execution_payload_bid_izar, process_parent_execution_payload_izar,
             process_proposer_slashings_izar, process_randao_izar,
         },
@@ -745,8 +744,9 @@ impl<E: EthSpec> Operation<E> for DepositRequest {
         "deposit_request".into()
     }
 
+    // Izar does not process deposit requests.
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.electra_enabled()
+        fork_name.electra_enabled() && !fork_name.izar_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -759,11 +759,7 @@ impl<E: EthSpec> Operation<E> for DepositRequest {
         spec: &ChainSpec,
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
-        if state.fork_name_unchecked().izar_enabled() {
-            process_deposit_request_izar(state, self)
-        } else {
-            process_deposit_requests(state, std::slice::from_ref(self), spec)
-        }
+        process_deposit_requests(state, std::slice::from_ref(self), spec)
     }
 }
 
@@ -800,8 +796,9 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
         "builder_deposit_request".into()
     }
 
+    // Izar does not process builder deposit requests.
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        fork_name.gloas_enabled() && !fork_name.izar_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -814,11 +811,7 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
         spec: &ChainSpec,
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
-        if state.fork_name_unchecked().izar_enabled() {
-            process_builder_deposit_request_izar(state, self, spec)
-        } else {
-            process_builder_deposit_requests(state, std::slice::from_ref(self), spec)
-        }
+        process_builder_deposit_requests(state, std::slice::from_ref(self), spec)
     }
 }
 

@@ -1,4 +1,5 @@
 //! Izar operations. Registration requests are only handled before Izar.
+use super::errors::BlockProcessingError;
 use super::{
     ParentBidFields, finish_parent_execution_payload,
     process_operations::{
@@ -10,7 +11,6 @@ use super::{
     apply_execution_payload_bid, errors::ExecutionPayloadBidInvalid, verify_bid_builder,
     xmss_signature_sets::execution_payload_bid_xmss_signature_set,
 };
-use super::{errors::BlockProcessingError, process_operations::initiate_builder_exit};
 use super::{
     errors::{BlockOperationError, IntoWithIndex, ProposerSlashingInvalid},
     process_operations::{
@@ -30,11 +30,7 @@ use types::{AbstractExecPayload, BeaconBlockRef, ExecutionRequestsIzar};
 use types::{
     BeaconBlockBodyRef, Domain, Hash256, ProposerSlashingIzar, Slot, VrfProof, is_valid_vrf_proof,
 };
-use types::{
-    BeaconState, BeaconStateError, BuilderDepositRequest, ChainSpec, DepositRequest, EthSpec,
-    PendingDeposit, compute_deposit_pubkey, consts::gloas::PAYLOAD_BUILDER_VERSION,
-    is_builder_withdrawal_credential, is_legacy_pubkey, xmss_deposit_pubkey,
-};
+use types::{BeaconState, BeaconStateError, ChainSpec, EthSpec};
 use types::{
     SignedExecutionPayloadBidIzar, XmssSignature, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
@@ -306,82 +302,6 @@ pub fn is_valid_randao_reveal_izar<E: EthSpec>(
     Ok(is_valid_vrf_proof(randao_reveal, slot, vrf_root))
 }
 
-/// Legacy keys are ignored on the request path. Already-pending deposits can still use them.
-pub fn process_deposit_request_izar<E: EthSpec>(
-    state: &mut BeaconState<E>,
-    deposit_request: &DepositRequest,
-) -> Result<(), BlockProcessingError> {
-    if is_legacy_pubkey(&deposit_request.pubkey) {
-        return Ok(());
-    }
-    let slot = state.slot();
-    state.pending_deposits_mut()?.push(PendingDeposit {
-        pubkey: deposit_request.pubkey,
-        withdrawal_credentials: deposit_request.withdrawal_credentials,
-        amount: deposit_request.amount,
-        signature: deposit_request.signature.clone(),
-        slot,
-    })?;
-
-    Ok(())
-}
-
-/// Builder deposits credit an XMSS identity. Newly created legacy builders exit immediately.
-pub fn process_builder_deposit_request_izar<E: EthSpec>(
-    state: &mut BeaconState<E>,
-    request: &BuilderDepositRequest,
-    spec: &ChainSpec,
-) -> Result<(), BlockProcessingError> {
-    if !is_builder_withdrawal_credential(request.withdrawal_credentials, spec) {
-        return Ok(());
-    }
-
-    let xmss_pubkey = compute_deposit_pubkey(&request.pubkey, &request.withdrawal_credentials);
-    let builder_pubkey = xmss_deposit_pubkey(&xmss_pubkey);
-    let builder_index = state
-        .builders()?
-        .iter()
-        .position(|builder| builder.pubkey == builder_pubkey);
-
-    match builder_index {
-        None => {
-            let slot = state.slot();
-            let builder_index = state.add_builder_to_registry(
-                builder_pubkey,
-                PAYLOAD_BUILDER_VERSION,
-                request.withdrawal_credentials,
-                request.amount,
-                slot,
-                spec,
-            )?;
-            if is_legacy_pubkey(&request.pubkey) {
-                initiate_builder_exit(state, builder_index, spec)?;
-            }
-        }
-        Some(builder_index) => {
-            let current_epoch = state.current_epoch();
-            let builder = state
-                .builders_mut()?
-                .into_get_mut(builder_index)
-                .ok_or(BeaconStateError::UnknownBuilder(builder_index as u64))?;
-
-            if is_legacy_pubkey(&request.pubkey)
-                && builder.execution_address
-                    != types::Address::from_word(request.withdrawal_credentials)
-            {
-                return Ok(());
-            }
-            if builder.withdrawable_epoch != spec.far_future_epoch && builder.balance == 0 {
-                builder.withdrawable_epoch =
-                    current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
-            }
-
-            builder.balance.safe_add_assign(request.amount)?;
-        }
-    }
-
-    Ok(())
-}
 /// The spec's `process_execution_payload_bid` of Izar.
 ///
 /// A self-build carries the empty XMSS signature. The bid of a builder is verified against
@@ -455,7 +375,7 @@ pub fn process_parent_execution_payload_izar<E: EthSpec, Payload: AbstractExecPa
 /// The spec's `apply_parent_execution_payload` of Izar: settles the builder payment of the
 /// parent, processes the execution requests of its payload, and marks the payload available.
 ///
-/// The PQ registration requests of validators and builders are not processed. The requests
+/// Deposit, builder deposit and PQ registration requests are not processed. The requests
 /// that name a validator or a builder do so by `XMSS_DEPOSIT_PREFIX` and its XMSS public key,
 /// which is what the `pubkey` of its record holds, see `process_operations`.
 pub fn apply_parent_execution_payload_izar<E: EthSpec>(
@@ -474,14 +394,10 @@ pub fn apply_parent_execution_payload_izar<E: EthSpec>(
 
     state.update_pubkey_cache()?;
 
-    for deposit_request in requests.deposits.iter() {
-        process_deposit_request_izar(state, deposit_request)?;
-    }
+    // [Modified in Izar] Deposit requests are not processed
     process_withdrawal_requests(state, &requests.withdrawals, spec)?;
     process_consolidation_requests(state, &requests.consolidations, spec)?;
-    for request in requests.builder_deposits.iter() {
-        process_builder_deposit_request_izar(state, request, spec)?;
-    }
+    // [Modified in Izar] Builder deposit requests are not processed
     process_builder_exit_requests(state, &requests.builder_exits, spec)?;
     finish_parent_execution_payload(state, &parent_bid)
 }

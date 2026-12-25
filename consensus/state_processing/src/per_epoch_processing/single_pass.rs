@@ -8,7 +8,6 @@ use crate::{
     per_block_processing::is_valid_deposit_signature,
     per_epoch_processing::{Delta, Error, ParticipationEpochSummary},
 };
-use bls::PublicKeyBytes;
 use itertools::izip;
 use milhouse::{Cow, List, Vector};
 use safe_arith::{SafeArith, SafeArithIter};
@@ -28,7 +27,6 @@ use types::{
         NUM_FLAG_INDICES, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
     },
 };
-use types::{compute_deposit_pubkey, is_legacy_pubkey, xmss_deposit_pubkey};
 
 pub struct SinglePassConfig {
     pub inactivity_updates: bool,
@@ -180,16 +178,6 @@ struct PendingDepositsContext {
     deposits_to_postpone: Vec<PendingDeposit>,
     /// New validators to be added to the state *after* processing completes.
     new_validator_deposits: Vec<PendingDeposit>,
-}
-
-/// [New in Izar:EIP8530] A validator that a pending deposit of the epoch being processed
-/// creates, as the later deposits of the epoch find it.
-#[derive(Debug, Clone, Copy)]
-struct NewValidator {
-    /// The validator is exited at once: a BLS public key names it.
-    is_exited: bool,
-    /// The validator is withdrawable before the next epoch.
-    is_withdrawn: bool,
 }
 
 struct EffectiveBalancesContext {
@@ -532,12 +520,9 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         let mut added_validators = Vec::new();
         for deposit in ctxt.new_validator_deposits {
             if izar_enabled {
-                // [Modified in Izar:EIP8530] A deposit names its validator by an XMSS public
-                // key, no deposit signature is verified, and no validator with BLS withdrawal
-                // credentials is created.
-                if let Some(validator_index) = apply_pending_deposit_izar(state, &deposit, spec)? {
-                    added_validators.push(validator_index);
-                }
+                // [Modified in Izar] Each deposit creates the validator of a late
+                // registration.
+                added_validators.push(apply_pending_deposit_izar(state, &deposit, spec)?);
                 continue;
             }
 
@@ -1302,6 +1287,9 @@ impl PendingDepositsContext {
         spec: &ChainSpec,
         config: &SinglePassConfig,
     ) -> Result<Self, Error> {
+        if state.fork_name_unchecked().izar_enabled() {
+            return Self::new_izar(state);
+        }
         let available_for_processing = state
             .deposit_balance_to_consume()?
             .safe_add(state.get_activation_exit_churn_limit(spec)?)?;
@@ -1319,13 +1307,6 @@ impl PendingDepositsContext {
             .start_slot(E::slots_per_epoch());
 
         let pending_deposits = state.pending_deposits()?;
-
-        // [Modified in Izar:EIP8530] A deposit names its validator by an XMSS public key, and a
-        // validator that an earlier deposit of this epoch creates is known to the later ones.
-        // That matters for a validator that a BLS public key names: it is exited at once, so a
-        // second deposit for it is postponed.
-        let izar_enabled = state.fork_name_unchecked().izar_enabled();
-        let mut new_validators: HashMap<PublicKeyBytes, NewValidator> = HashMap::new();
 
         for deposit in pending_deposits.iter() {
             // Do not process deposit requests if pre-Fulu and the Eth1 bridge deposits are not yet applied.
@@ -1357,20 +1338,8 @@ impl PendingDepositsContext {
             // `true` both for the actual value & the default placeholder value (`FAR_FUTURE_EPOCH`).
             let mut is_validator_exited = false;
             let mut is_validator_withdrawn = false;
-            let validator_pubkey = if izar_enabled {
-                xmss_deposit_pubkey(&compute_deposit_pubkey(
-                    &deposit.pubkey,
-                    &deposit.withdrawal_credentials,
-                ))
-            } else {
-                deposit.pubkey
-            };
-            let opt_validator_index = state.pubkey_cache().get(&validator_pubkey);
-            let opt_new_validator = new_validators.get(&validator_pubkey).copied();
-            if let Some(new_validator) = opt_new_validator {
-                is_validator_exited = new_validator.is_exited;
-                is_validator_withdrawn = new_validator.is_withdrawn;
-            } else if let Some(validator_index) = opt_validator_index {
+            let opt_validator_index = state.pubkey_cache().get(&deposit.pubkey);
+            if let Some(validator_index) = opt_validator_index {
                 let validator = state.get_validator(validator_index)?;
                 let already_exited = validator.exit_epoch < spec.far_future_epoch;
                 // In the spec process_registry_updates is called before process_pending_deposits
@@ -1391,18 +1360,13 @@ impl PendingDepositsContext {
             if is_validator_withdrawn {
                 // Deposited balance will never become active. Queue a balance increase but do not
                 // consume churn. Validator index must be known if the validator is known to be
-                // withdrawn (see calculation of `is_validator_withdrawn` above), unless an
-                // earlier deposit of this epoch creates the validator.
-                if opt_new_validator.is_some() {
-                    new_validator_deposits.push(deposit.clone());
-                } else {
-                    let validator_index =
-                        opt_validator_index.ok_or(Error::PendingDepositsLogicError)?;
-                    validator_deposits_to_process
-                        .entry(validator_index)
-                        .or_insert(0)
-                        .safe_add_assign(deposit.amount)?;
-                }
+                // withdrawn (see calculation of `is_validator_withdrawn` above).
+                let validator_index =
+                    opt_validator_index.ok_or(Error::PendingDepositsLogicError)?;
+                validator_deposits_to_process
+                    .entry(validator_index)
+                    .or_insert(0)
+                    .safe_add_assign(deposit.amount)?;
             } else if is_validator_exited {
                 // Validator is exiting, postpone the deposit until after withdrawable epoch
                 deposits_to_postpone.push(deposit.clone());
@@ -1424,26 +1388,6 @@ impl PendingDepositsContext {
                 } else {
                     // The `PendingDeposit` is for a new validator
                     new_validator_deposits.push(deposit.clone());
-
-                    // [New in Izar:EIP8530] The first deposit for an XMSS key creates its
-                    // validator, unless it has BLS withdrawal credentials.
-                    if izar_enabled
-                        && opt_new_validator.is_none()
-                        && deposit.withdrawal_credentials.as_slice().first()
-                            != Some(&spec.bls_withdrawal_prefix_byte)
-                    {
-                        let is_exited = is_legacy_pubkey(&deposit.pubkey);
-                        let is_withdrawn = is_exited
-                            && current_epoch.safe_add(spec.min_validator_withdrawability_delay)?
-                                < next_epoch;
-                        new_validators.insert(
-                            validator_pubkey,
-                            NewValidator {
-                                is_exited,
-                                is_withdrawn,
-                            },
-                        );
-                    }
                 }
             }
 
@@ -1463,6 +1407,31 @@ impl PendingDepositsContext {
             deposit_balance_to_consume,
             validator_deposits_to_process,
             deposits_to_postpone,
+            new_validator_deposits,
+        })
+    }
+
+    /// [Modified in Izar] Every pending deposit is a late registration with an
+    /// unused XMSS public key, so each finalized one creates a validator, up to
+    /// `MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR` per epoch. No churn is consumed and nothing is
+    /// postponed.
+    fn new_izar<E: EthSpec>(state: &BeaconState<E>) -> Result<Self, Error> {
+        let finalized_slot = state
+            .finalized_checkpoint()
+            .epoch
+            .start_slot(E::slots_per_epoch());
+        let new_validator_deposits = state
+            .pending_deposits()?
+            .iter()
+            .take_while(|deposit| deposit.slot <= finalized_slot)
+            .take(E::max_pending_deposits_per_epoch_izar())
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(Self {
+            next_deposit_index: new_validator_deposits.len(),
+            deposit_balance_to_consume: state.deposit_balance_to_consume()?,
+            validator_deposits_to_process: HashMap::new(),
+            deposits_to_postpone: vec![],
             new_validator_deposits,
         })
     }
