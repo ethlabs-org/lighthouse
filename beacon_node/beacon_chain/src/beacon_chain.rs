@@ -1839,7 +1839,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 *state.get_block_root(decision_slot)?
             }
         } else {
-            state.attester_shuffling_decision_root(dependent_block_root, relative_epoch)?
+            state.attester_shuffling_decision_root(
+                dependent_block_root,
+                relative_epoch,
+                &self.spec,
+            )?
         };
 
         let pubkeys = self.head_pubkeys();
@@ -3005,8 +3009,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Compute the shuffling ID for the head state in the `target_epoch`.
         let relative_epoch = RelativeEpoch::from_epoch(state.current_epoch(), target_epoch)
             .map_err(|e| Error::BeaconStateError(e.into()))?;
-        let head_shuffling_id =
-            AttestationShufflingId::new(self.genesis_block_root, state, relative_epoch)?;
+        let head_shuffling_id = AttestationShufflingId::new(
+            self.genesis_block_root,
+            state,
+            relative_epoch,
+            &self.spec,
+        )?;
 
         // Load the block's shuffling ID from fork choice. We use the variant of `get_block` that
         // checks descent from the finalized block, so there's one case where we'll spuriously
@@ -4907,12 +4915,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 > old_head_slot.epoch(T::EthSpec::slots_per_epoch());
 
                             let dependent_root = state.attester_shuffling_decision_root(
-                                self.genesis_block_root,
+                                block_root,
                                 RelativeEpoch::Next,
+                                &self.spec,
                             );
                             let prev_dependent_root = state.attester_shuffling_decision_root(
-                                self.genesis_block_root,
+                                block_root,
                                 RelativeEpoch::Current,
+                                &self.spec,
                             );
 
                             match (dependent_root, prev_dependent_root) {
@@ -4952,12 +4962,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
                             let current_epoch_dependent_root = state
                                 .attester_shuffling_decision_root(
-                                    self.genesis_block_root,
+                                    block_root,
                                     RelativeEpoch::Current,
+                                    &self.spec,
                                 );
                             let next_epoch_dependent_root = state.attester_shuffling_decision_root(
-                                self.genesis_block_root,
+                                block_root,
                                 RelativeEpoch::Next,
+                                &self.spec,
                             );
 
                             match (current_epoch_dependent_root, next_epoch_dependent_root) {
@@ -5544,7 +5556,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         state: &mut BeaconState<T::EthSpec>,
     ) -> Result<(), BlockError> {
         for relative_epoch in [RelativeEpoch::Current, RelativeEpoch::Next] {
-            let shuffling_id = AttestationShufflingId::new(block_root, state, relative_epoch)?;
+            let shuffling_id =
+                AttestationShufflingId::new(block_root, state, relative_epoch, &self.spec)?;
             let shuffling_epoch = relative_epoch.into_epoch(state.current_epoch());
 
             if self.shuffling_cache.read().contains(&shuffling_id) {

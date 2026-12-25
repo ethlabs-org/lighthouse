@@ -1610,8 +1610,13 @@ impl<E: EthSpec> BeaconState<E> {
         block_root: Hash256,
     ) -> Result<Hash256, BeaconStateError> {
         // Epoch cache decision root for the current epoch (N) is the block root at the end of epoch
-        // N - 1. This is the same as the root that determines the next epoch attester shuffling.
-        self.attester_shuffling_decision_root(block_root, RelativeEpoch::Next)
+        // N - 1.
+        self.block_root_at_decision_slot(
+            block_root,
+            self.current_epoch()
+                .start_slot(E::slots_per_epoch())
+                .saturating_sub(1_u64),
+        )
     }
 
     /// Returns the block root which decided the attester shuffling for the given `relative_epoch`.
@@ -1625,25 +1630,27 @@ impl<E: EthSpec> BeaconState<E> {
         &self,
         block_root: Hash256,
         relative_epoch: RelativeEpoch,
+        spec: &ChainSpec,
     ) -> Result<Hash256, BeaconStateError> {
-        let decision_slot = self.attester_shuffling_decision_slot(relative_epoch);
-        if self.slot() == decision_slot {
+        let epoch = relative_epoch.into_epoch(self.current_epoch());
+        self.block_root_at_decision_slot(
+            block_root,
+            spec.attester_shuffling_decision_slot::<E>(epoch),
+        )
+    }
+
+    /// The root of the latest block at or before `decision_slot`, where `block_root` is the latest
+    /// block applied to `self`.
+    fn block_root_at_decision_slot(
+        &self,
+        block_root: Hash256,
+        decision_slot: Slot,
+    ) -> Result<Hash256, BeaconStateError> {
+        if self.slot() <= decision_slot {
             Ok(block_root)
         } else {
             self.get_block_root(decision_slot).copied()
         }
-    }
-
-    /// Returns the slot at which the proposer shuffling was decided. The block root at this slot
-    /// can be used to key the proposer shuffling for the current epoch.
-    fn attester_shuffling_decision_slot(&self, relative_epoch: RelativeEpoch) -> Slot {
-        match relative_epoch {
-            RelativeEpoch::Next => self.current_epoch(),
-            RelativeEpoch::Current => self.previous_epoch(),
-            RelativeEpoch::Previous => self.previous_epoch().saturating_sub(1_u64),
-        }
-        .start_slot(E::slots_per_epoch())
-        .saturating_sub(1_u64)
     }
 
     /// Compute the proposer (not necessarily for the Beacon chain) from a list of indices.

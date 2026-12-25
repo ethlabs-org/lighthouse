@@ -1264,9 +1264,13 @@ impl ChainSpec {
         // At the Fulu fork epoch itself, the shuffling is computed "the old way" with no lookahead.
         // Therefore for `epoch == fulu_fork_epoch` we must take the `else` branch. Checking if Fulu
         // is enabled at `epoch - 1` accomplishes this neatly.
+        //
+        // The upgrade to Izar draws the proposers of its epoch again, from a state that the last
+        // block before the fork decides, so the Izar fork epoch has no lookahead either.
         if self
             .fork_name_at_epoch(epoch.saturating_sub(1_u64))
             .fulu_enabled()
+            && self.izar_fork_epoch != Some(epoch)
         {
             // Post-Fulu the proposer shuffling decision slot for epoch N is the slot at the end
             // of epoch N - 2 (note: min_seed_lookahead=1 in all current configs).
@@ -1283,6 +1287,24 @@ impl ChainSpec {
                 .start_slot(E::slots_per_epoch())
                 .saturating_sub(1_u64)
         }
+    }
+
+    /// Returns the slot at which the attester shuffling and the payload timeliness committees of
+    /// `epoch` were decided.
+    ///
+    /// That is the slot at the end of epoch N - 2 for epoch N, except at the Izar fork epoch. The
+    /// upgrade draws the committees of that epoch again, so the last block before the fork
+    /// decides them. Two branches can share the seed of the epoch and still have other committees.
+    pub fn attester_shuffling_decision_slot<E: EthSpec>(&self, epoch: Epoch) -> Slot {
+        let lookahead = if self.izar_fork_epoch == Some(epoch) {
+            0
+        } else {
+            1
+        };
+        epoch
+            .saturating_sub(Epoch::new(lookahead))
+            .start_slot(E::slots_per_epoch())
+            .saturating_sub(1_u64)
     }
 
     /// Returns a `ChainSpec` compatible with the Ethereum Foundation specification.

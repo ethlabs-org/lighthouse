@@ -395,9 +395,13 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
         }
 
         // Update the attester cache.
-        let shuffling_id =
-            AttestationShufflingId::new(head_block_root, &state, RelativeEpoch::Next)
-                .map_err(BeaconChainError::from)?;
+        let shuffling_id = AttestationShufflingId::new(
+            head_block_root,
+            &state,
+            RelativeEpoch::Next,
+            &beacon_chain.spec,
+        )
+        .map_err(BeaconChainError::from)?;
         let committee_cache = state
             .committee_cache(RelativeEpoch::Next)
             .map_err(BeaconChainError::from)?
@@ -421,7 +425,7 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
         } else {
             debug!(
                 %shuffling_epoch,
-                "Skipping priming of attester cache for Gloas boundary epoch"
+                "Skipping priming of attester cache for fork boundary epoch"
             );
         }
     }

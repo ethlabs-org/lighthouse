@@ -784,7 +784,8 @@ where
             .map_err(|e| descriptive_db_error("head state", &e))?
             .ok_or("Head state not found in store")?;
 
-        let head_shuffling_ids = BlockShufflingIds::try_from_head(head_block_root, &head_state)?;
+        let head_shuffling_ids =
+            BlockShufflingIds::try_from_head(head_block_root, &head_state, &self.spec)?;
 
         // Load the execution envelope from the store if the head has a Full payload.
         let execution_envelope = if head_payload_status == PayloadStatus::Full {

@@ -146,7 +146,7 @@ fn compute_historic_attester_duties<T: BeaconChainTypes>(
 
     let dependent_root = state
         // The only block which decides its own shuffling is the genesis block.
-        .attester_shuffling_decision_root(chain.genesis_block_root, relative_epoch)
+        .attester_shuffling_decision_root(chain.genesis_block_root, relative_epoch, &chain.spec)
         .map_err(BeaconChainError::from)
         .map_err(warp_utils::reject::unhandled_error)?;
 
@@ -176,6 +176,14 @@ fn ensure_state_knows_attester_duties_for_epoch<E: EthSpec>(
     builder_onboarding_cache: Option<&OnboardBuildersCache>,
     spec: &ChainSpec,
 ) -> Result<(), warp::reject::Rejection> {
+    // Since there's a one-epoch look-head on attester duties, it suffices to only advance to
+    // the prior epoch. The upgrade to Izar decides the duties of its own epoch.
+    let minimum_epoch = if spec.izar_fork_epoch == Some(target_epoch) {
+        target_epoch
+    } else {
+        target_epoch.saturating_sub(1_u64)
+    };
+
     // Protect against an inconsistent slot clock.
     if state.current_epoch() > target_epoch {
         return Err(warp_utils::reject::custom_server_error(format!(
@@ -183,12 +191,8 @@ fn ensure_state_knows_attester_duties_for_epoch<E: EthSpec>(
             state.current_epoch(),
             target_epoch
         )));
-    } else if state.current_epoch() + 1 < target_epoch {
-        // Since there's a one-epoch look-head on attester duties, it suffices to only advance to
-        // the prior epoch.
-        let target_slot = target_epoch
-            .saturating_sub(1_u64)
-            .start_slot(E::slots_per_epoch());
+    } else if state.current_epoch() < minimum_epoch {
+        let target_slot = minimum_epoch.start_slot(E::slots_per_epoch());
 
         // A "partial" state advance is adequate since attester duties don't rely on state roots.
         partial_state_advance(

@@ -64,7 +64,13 @@ pub fn ptc_duties<T: BeaconChainTypes>(
         let head_state = &cached_head.snapshot.beacon_state;
         let head_epoch = head_state.current_epoch();
 
-        let head_can_serve_request = head_state.fork_name_unchecked().gloas_enabled()
+        // The upgrades to Gloas and Izar decide the PTCs from their epoch on.
+        let head_fork = head_state.fork_name_unchecked();
+        let request_fork = chain.spec.fork_name_at_epoch(request_epoch);
+        let head_is_before_upgrade = !head_fork.gloas_enabled()
+            || (request_fork.izar_enabled() && !head_fork.izar_enabled());
+
+        let head_can_serve_request = !head_is_before_upgrade
             && (request_epoch == head_epoch || request_epoch == head_epoch + 1);
 
         if head_can_serve_request {
@@ -75,7 +81,7 @@ pub fn ptc_duties<T: BeaconChainTypes>(
                 execution_optimistic,
                 chain,
             )
-        } else if !head_state.fork_name_unchecked().gloas_enabled() {
+        } else if head_is_before_upgrade {
             compute_ptc_duties_from_shuffling_cache(
                 request_epoch,
                 request_indices,
@@ -113,8 +119,8 @@ fn compute_ptc_duties_from_cached_head<T: BeaconChainTypes>(
     convert_to_api_response(duties, dependent_root, execution_optimistic)
 }
 
-/// If the head is pre-Gloas we need to run the fork upgrade to get the PTCs. Use the shuffling
-/// cache so we only do this once instead of once per request.
+/// If the head is from before the upgrade to Gloas or Izar we need to run the upgrade to get the
+/// PTCs. Use the shuffling cache so we only do this once instead of once per request.
 fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
     request_epoch: Epoch,
     request_indices: &[u64],
@@ -167,7 +173,7 @@ fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
         })
         .collect();
 
-    // The head is pre-Gloas, so it's always the dependent root.
+    // The head is from before the upgrade, so it's always the dependent root.
     convert_to_api_response(duties, head_block_root, execution_optimistic)
 }
 

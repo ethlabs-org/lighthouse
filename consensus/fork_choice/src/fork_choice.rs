@@ -413,11 +413,15 @@ where
 
         let finalized_block_slot = anchor_block.slot();
         let finalized_block_state_root = anchor_block.state_root();
-        let current_epoch_shuffling_id =
-            AttestationShufflingId::new(anchor_block_root, anchor_state, RelativeEpoch::Current)
-                .map_err(Error::BeaconStateError)?;
+        let current_epoch_shuffling_id = AttestationShufflingId::new(
+            anchor_block_root,
+            anchor_state,
+            RelativeEpoch::Current,
+            spec,
+        )
+        .map_err(Error::BeaconStateError)?;
         let next_epoch_shuffling_id =
-            AttestationShufflingId::new(anchor_block_root, anchor_state, RelativeEpoch::Next)
+            AttestationShufflingId::new(anchor_block_root, anchor_state, RelativeEpoch::Next, spec)
                 .map_err(Error::BeaconStateError)?;
 
         let (execution_status, execution_payload_parent_hash, execution_payload_block_hash) =
@@ -1074,12 +1078,14 @@ where
                     block_root,
                     state,
                     RelativeEpoch::Current,
+                    spec,
                 )
                 .map_err(Error::BeaconStateError)?,
                 next_epoch_shuffling_id: AttestationShufflingId::new(
                     block_root,
                     state,
                     RelativeEpoch::Next,
+                    spec,
                 )
                 .map_err(Error::BeaconStateError)?,
                 state_root: block.state_root(),

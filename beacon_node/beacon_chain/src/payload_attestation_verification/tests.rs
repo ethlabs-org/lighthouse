@@ -546,7 +546,12 @@ async fn ptc_cache_is_primed_at_gloas_fork_boundary() {
         if slot == fork_boundary_slot + 1 {
             // Simulate a competing branch that populated the attester cache with a
             // different PTC. The voted block's parent is already post-fork here.
-            let ids = BlockShufflingIds::try_from_head(head.head_block_root(), state).unwrap();
+            let ids = BlockShufflingIds::try_from_head(
+                head.head_block_root(),
+                state,
+                &harness.chain.spec,
+            )
+            .unwrap();
             let mut stale = harness
                 .chain
                 .shuffling_cache
@@ -631,7 +636,8 @@ async fn ptc_at_gloas_fork_after_skipped_epoch_uses_voted_block_key() {
     assert!(state.fork_name_unchecked().gloas_enabled());
 
     // The scenario under test: the last pre-fork block is the attester decision block.
-    let ids = BlockShufflingIds::try_from_head(fork_block_root, state).unwrap();
+    let ids =
+        BlockShufflingIds::try_from_head(fork_block_root, state, &harness.chain.spec).unwrap();
     assert_eq!(ids.current.shuffling_epoch, gloas_fork_epoch);
     assert_eq!(ids.current.shuffling_decision_block, last_pre_fork_root);
 

@@ -49,13 +49,19 @@ pub enum CachedPTCs<E: EthSpec> {
 }
 
 impl<E: EthSpec> CachedPTCs<E> {
-    /// Returns `None` at the Gloas fork boundary (pre-Gloas state, Gloas shuffling epoch); the
-    /// on-demand miss path in `with_cached_shuffling` handles those.
+    /// Returns `None` if `state` is from before an upgrade that decides the committees of `epoch`,
+    /// or from after the upgrade to Izar if `epoch` is before it; the on-demand miss path in
+    /// `with_cached_shuffling` handles the former. An Izar state does not hold the attesters of the
+    /// epochs before the upgrade.
     pub fn try_from_state(
         state: &BeaconState<E>,
         epoch: Epoch,
         spec: &ChainSpec,
     ) -> Result<Option<Self>, BeaconChainError> {
+        let is_izar_epoch = spec.fork_name_at_epoch(epoch).izar_enabled();
+        if state.fork_name_unchecked().izar_enabled() != is_izar_epoch {
+            return Ok(None);
+        }
         if shuffling_requires_ptcs(epoch, spec) {
             if !state.fork_name_unchecked().gloas_enabled() {
                 return Ok(None);
@@ -454,7 +460,11 @@ where
                 .start_slot(T::EthSpec::slots_per_epoch()),
             head_block.slot,
         );
-        if spec.gloas_fork_epoch == Some(shuffling_epoch) {
+        // The upgrades to Gloas and Izar draw the committees of their epoch, so the state must
+        // have crossed the fork.
+        let is_upgrade_epoch = spec.gloas_fork_epoch == Some(shuffling_epoch)
+            || spec.izar_fork_epoch == Some(shuffling_epoch);
+        if is_upgrade_epoch {
             target_slot = std::cmp::max(
                 target_slot,
                 shuffling_epoch.start_slot(T::EthSpec::slots_per_epoch()),
@@ -479,9 +489,8 @@ where
 
         // If the state is still in an earlier epoch, advance it to the `target_slot` so that its
         // next epoch committee cache matches the `shuffling_epoch`.
-        let advance_to_gloas_fork = spec.gloas_fork_epoch == Some(shuffling_epoch)
-            && state.current_epoch() < shuffling_epoch;
-        if state.current_epoch() + 1 < shuffling_epoch || advance_to_gloas_fork {
+        let advance_to_upgrade = is_upgrade_epoch && state.current_epoch() < shuffling_epoch;
+        if state.current_epoch() + 1 < shuffling_epoch || advance_to_upgrade {
             // Advance the state into the required slot, using the "partial" method since the state
             // roots are not relevant for the shuffling.
             partial_state_advance(
@@ -567,14 +576,17 @@ impl BlockShufflingIds {
     pub fn try_from_head<E: EthSpec>(
         head_block_root: Hash256,
         head_state: &BeaconState<E>,
+        spec: &ChainSpec,
     ) -> Result<Self, String> {
         let get_shuffling_id = |relative_epoch| {
-            AttestationShufflingId::new(head_block_root, head_state, relative_epoch).map_err(|e| {
-                format!(
-                    "Unable to get attester shuffling decision slot for the epoch {:?}: {:?}",
-                    relative_epoch, e
-                )
-            })
+            AttestationShufflingId::new(head_block_root, head_state, relative_epoch, spec).map_err(
+                |e| {
+                    format!(
+                        "Unable to get attester shuffling decision slot for the epoch {:?}: {:?}",
+                        relative_epoch, e
+                    )
+                },
+            )
         };
 
         Ok(Self {

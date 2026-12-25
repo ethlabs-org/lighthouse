@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 
 use crate::{
-    core::{Epoch, EthSpec, Hash256, RelativeEpoch},
+    core::{ChainSpec, Epoch, EthSpec, Hash256, RelativeEpoch},
     state::{BeaconState, BeaconStateError},
 };
 
@@ -16,7 +16,8 @@ use crate::{
 ///
 /// - The epoch for which the shuffling should be effective.
 /// - A block root, where this is the root at the *last* slot of the penultimate epoch. I.e., the
-///   final block which contributed a randao reveal to the seed for the shuffling.
+///   final block which contributed a randao reveal to the seed for the shuffling. The Izar fork
+///   epoch is an exception, see `ChainSpec::attester_shuffling_decision_slot`.
 ///
 /// The struct stores exactly that 2-tuple.
 #[derive(Debug, PartialEq, Eq, Clone, Hash, Serialize, Deserialize, Encode, Decode)]
@@ -37,11 +38,12 @@ impl AttestationShufflingId {
         block_root: Hash256,
         state: &BeaconState<E>,
         relative_epoch: RelativeEpoch,
+        spec: &ChainSpec,
     ) -> Result<Self, BeaconStateError> {
         let shuffling_epoch = relative_epoch.into_epoch(state.current_epoch());
 
         let shuffling_decision_block =
-            state.attester_shuffling_decision_root(block_root, relative_epoch)?;
+            state.attester_shuffling_decision_root(block_root, relative_epoch, spec)?;
 
         Ok(Self {
             shuffling_epoch,

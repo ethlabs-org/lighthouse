@@ -38,22 +38,22 @@ impl WindowEpoch {
     fn shuffling_id<E: EthSpec>(
         self,
         state: &BeaconState<E>,
+        spec: &ChainSpec,
     ) -> Result<AttestationShufflingId, Error> {
         // Block root is only used for genesis so we use zero.
         let block_root = Hash256::ZERO;
         match self {
-            Self::Current => AttestationShufflingId::new(block_root, state, RelativeEpoch::Current)
-                .map_err(Error::AttestationShufflingIdError),
+            Self::Current => {
+                AttestationShufflingId::new(block_root, state, RelativeEpoch::Current, spec)
+                    .map_err(Error::AttestationShufflingIdError)
+            }
             Self::Previous => {
-                AttestationShufflingId::new(block_root, state, RelativeEpoch::Previous)
+                AttestationShufflingId::new(block_root, state, RelativeEpoch::Previous, spec)
                     .map_err(Error::AttestationShufflingIdError)
             }
             Self::PrevPrev => {
                 let epoch = self.epoch(state);
-                let shuffling_decision_slot = epoch
-                    .saturating_sub(1u64)
-                    .start_slot(E::slots_per_epoch())
-                    .saturating_sub(1u64);
+                let shuffling_decision_slot = spec.attester_shuffling_decision_slot::<E>(epoch);
                 let shuffling_decision_root = state
                     .get_block_root(shuffling_decision_slot)
                     .copied()
@@ -122,8 +122,9 @@ struct SlotAssignment {
 pub(crate) fn attestation_shuffling_id<E: EthSpec>(
     state: &BeaconState<E>,
     window_epoch: WindowEpoch,
+    spec: &ChainSpec,
 ) -> Result<AttestationShufflingId, Error> {
-    window_epoch.shuffling_id(state)
+    window_epoch.shuffling_id(state, spec)
 }
 
 impl SlotAssignment {
@@ -136,7 +137,7 @@ impl SlotAssignment {
         spec: &ChainSpec,
         prev: Option<&SlotAssignments>,
     ) -> Result<Self, Error> {
-        let key = window_epoch.shuffling_id(state)?;
+        let key = window_epoch.shuffling_id(state, spec)?;
         if let Some(existing) =
             prev.and_then(|prev| prev.assignments.iter().find(|existing| existing.key == key))
         {
@@ -189,13 +190,14 @@ impl SlotAssignments {
     pub(crate) fn shuffling_source_needed<E: EthSpec>(
         state: &BeaconState<E>,
         prev: Option<&Self>,
+        spec: &ChainSpec,
     ) -> Result<Option<Epoch>, Error> {
         let window_epoch = WindowEpoch::PrevPrev;
         let epoch = window_epoch.epoch(state);
         if holds_committees_of(state, epoch) {
             return Ok(None);
         }
-        let key = window_epoch.shuffling_id(state)?;
+        let key = window_epoch.shuffling_id(state, spec)?;
         let is_known = prev.is_some_and(|prev| {
             prev.assignments
                 .iter()

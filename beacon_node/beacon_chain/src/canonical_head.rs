@@ -1250,10 +1250,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let is_epoch_transition =
                 parent_epoch.is_some_and(|parent_epoch| head_epoch > parent_epoch);
 
-            let current_epoch_dependent_root = state
-                .attester_shuffling_decision_root(self.genesis_block_root, RelativeEpoch::Current);
-            let next_epoch_dependent_root = state
-                .attester_shuffling_decision_root(self.genesis_block_root, RelativeEpoch::Next);
+            let current_epoch_dependent_root = state.attester_shuffling_decision_root(
+                new_snapshot.beacon_block_root,
+                RelativeEpoch::Current,
+                &self.spec,
+            );
+            let next_epoch_dependent_root = state.attester_shuffling_decision_root(
+                new_snapshot.beacon_block_root,
+                RelativeEpoch::Next,
+                &self.spec,
+            );
 
             match (current_epoch_dependent_root, next_epoch_dependent_root) {
                 (Ok(current_epoch_dependent_root), Ok(next_epoch_dependent_root)) => {
@@ -1386,7 +1392,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // [New in Izar] Load the state that the committees of the epoch before the previous one
         // are read from, if it will be required.
         let shuffling_source = fcr
-            .shuffling_source_needed(&head_state)?
+            .shuffling_source_needed(&head_state, store.get_chain_spec())?
             .map(|epoch| {
                 Self::load_fcr_shuffling_source(store, builder_onboarding_cache, &head_state, epoch)
             })
@@ -1469,7 +1475,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             )?)
         };
         let shuffling_source =
-            FastConfirmationRule::initial_shuffling_source_needed(&snapshot.beacon_state)?
+            FastConfirmationRule::initial_shuffling_source_needed(&snapshot.beacon_state, spec)?
                 .map(|epoch| {
                     Self::load_fcr_shuffling_source(store, None, &snapshot.beacon_state, epoch)
                 })
@@ -1596,6 +1602,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         match BlockShufflingIds::try_from_head(
             new_snapshot.beacon_block_root,
             &new_snapshot.beacon_state,
+            &self.spec,
         ) {
             Ok(head_shuffling_ids) => self
                 .shuffling_cache

@@ -342,20 +342,22 @@ impl FastConfirmationRule {
     pub fn shuffling_source_needed<E: EthSpec>(
         &self,
         head_state: &BeaconState<E>,
+        spec: &ChainSpec,
     ) -> Result<Option<types::Epoch>, Error> {
         if *self.slot_assignments.key()
-            == attestation_shuffling_id(head_state, WindowEpoch::Current)?
+            == attestation_shuffling_id(head_state, WindowEpoch::Current, spec)?
         {
             return Ok(None);
         }
-        SlotAssignments::shuffling_source_needed(head_state, Some(&self.slot_assignments))
+        SlotAssignments::shuffling_source_needed(head_state, Some(&self.slot_assignments), spec)
     }
 
     /// [New in Izar] As [`Self::shuffling_source_needed`], for [`Self::new`].
     pub fn initial_shuffling_source_needed<E: EthSpec>(
         head_state: &BeaconState<E>,
+        spec: &ChainSpec,
     ) -> Result<Option<types::Epoch>, Error> {
-        SlotAssignments::shuffling_source_needed(head_state, None)
+        SlotAssignments::shuffling_source_needed(head_state, None, spec)
     }
 
     /// Spec: `get_previous_balance_source`.
@@ -386,7 +388,7 @@ impl FastConfirmationRule {
         // late block or reorg). Each cache is rebuilt from scratch, independently, when its own
         // key is stale.
         let head_current_epoch_shuffling_id =
-            attestation_shuffling_id(head_state, WindowEpoch::Current)?;
+            attestation_shuffling_id(head_state, WindowEpoch::Current, spec)?;
 
         if *self.slot_assignments.key() != head_current_epoch_shuffling_id {
             let _span = debug_span!("fcr_rebuild_assignments").entered();
