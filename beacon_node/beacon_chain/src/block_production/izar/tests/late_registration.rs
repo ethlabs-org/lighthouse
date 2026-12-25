@@ -1,6 +1,7 @@
 //! Late registrations on chains that split before the upgrade to Izar: every state must resolve
 //! validators by its own registry, in memory and after a restart.
 use super::*;
+use crate::BlockError;
 use state_processing::{
     per_block_processing::{
         izar::process_validator_pq_registration_requests_izar,
@@ -184,112 +185,33 @@ async fn sync(node: &H, source: &H, slots: std::ops::RangeInclusive<u64>) {
     if node.get_current_slot() < *slots.end() {
         node.set_current_slot(Slot::new(*slots.end()));
     }
-    let segment = range_sync_blocks(source, slots);
+    import(node, range_sync_blocks(source, slots))
+        .await
+        .unwrap();
+}
+
+async fn import(
+    node: &H,
+    blocks: Vec<crate::block_verification_types::RangeSyncBlock<E>>,
+) -> Result<(), BlockError> {
     let result = Box::pin(
         node.chain
-            .process_chain_segment(segment, crate::NotifyExecutionLayer::Yes),
+            .process_chain_segment(blocks, crate::NotifyExecutionLayer::Yes),
     )
     .await;
-    if let crate::ChainSegmentResult::Failed { error, .. } = result {
-        panic!("range sync failed: {error:?}");
-    }
     node.chain.recompute_head_at_current_slot().await;
+    match result {
+        crate::ChainSegmentResult::Successful { .. } => Ok(()),
+        crate::ChainSegmentResult::Failed { error, .. } => Err(error),
+    }
 }
 
 /// Propose a block at `slot` on the head of `node` and import it with its payload.
 async fn propose(node: &H, keys: &Keys, slot: Slot) -> Hash256 {
-    use crate::{NotifyExecutionLayer, payload_envelope_verification::EnvelopeSource};
-    use types::BlockImportSource;
-
-    node.set_current_slot(slot);
-    let spec = &node.spec;
-    let head = node.chain.canonical_head.cached_head();
-    let parent_root = head.head_block_root();
-    let parent_envelope = node
-        .chain
-        .store
-        .get_payload_envelope_summary(&parent_root)
-        .unwrap()
-        .map(Arc::new);
-    let mut pre = node.get_current_state();
-    complete_state_advance(&mut pre, None, slot, None, spec).unwrap();
-    pre.build_caches(spec).unwrap();
-    let (block, _, _, _, Some((envelope, _, _)), _) = node
-        .chain
-        .produce_block_on_state_gloas(
-            pre.clone(),
-            None,
-            parent_root,
-            head.head_payload_status(),
-            parent_envelope,
-            slot,
-            vrf_proof(slot),
-            GraffitiSettings::new(None, None),
-            ProduceBlockVerification::VerifyRandao,
-            eth2::types::BuilderConfig::empty(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("missing local envelope")
-    };
-    let proposer = pre
-        .get_validator(block.to_ref().proposer_index() as usize)
-        .unwrap();
-    let secret_key = &keys[&proposer.pubkey];
-    let domain = |domain| {
-        spec.get_domain(
-            pre.current_epoch(),
-            domain,
-            &pre.fork(),
-            pre.genesis_validators_root(),
-        )
-    };
-    let root = block.signing_root(domain(Domain::BeaconProposer));
-    let block =
-        SignedBeaconBlock::from_block_izar(block, xmss_sign(secret_key, root, 0).unwrap()).unwrap();
-    let ExecutionPayloadEnvelope::Izar(message) = Arc::unwrap_or_clone(envelope) else {
-        panic!("wrong fork")
-    };
-    let root = message.signing_root(domain(Domain::BeaconBuilder));
-    let envelope = SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
-        message,
-        signature: xmss_sign(secret_key, root, 0).unwrap(),
-    });
-
-    let block = Arc::new(block);
-    let block_root = block.canonical_root();
-    let verified = Box::pin(node.chain.verify_block_for_gossip(block.clone()))
-        .await
-        .unwrap();
-    Box::pin(node.chain.process_block(
-        block_root,
-        verified,
-        NotifyExecutionLayer::Yes,
-        BlockImportSource::Gossip,
-        || Ok(()),
-    ))
+    node.propose_izar_block(slot, vrf_proof(slot), |name, root| {
+        xmss_sign(&keys[name], root, 0).unwrap()
+    })
     .await
-    .unwrap();
-    node.process_gossip_columns(&block, None).await;
-    let verified = Box::pin(
-        node.chain
-            .verify_envelope_for_gossip(Arc::new(envelope), EnvelopeSource::Gossip),
-    )
-    .await
-    .unwrap();
-    Box::pin(node.chain.process_execution_payload_envelope(
-        block_root,
-        verified,
-        NotifyExecutionLayer::Yes,
-        BlockImportSource::Gossip,
-        || Ok(()),
-    ))
-    .await
-    .unwrap();
-    node.chain.recompute_head_at_current_slot().await;
-    assert_eq!(node.head_block_root(), block_root);
-    block_root
 }
 
 /// Every validator attests in `epoch`, and the only block of the epoch is at its last slot.
@@ -452,6 +374,8 @@ async fn late_registrations_on_two_branches() {
 
     // Node A gets branch B, which has more votes.
     assert_eq!(a.head_block_root(), root_a);
+    let mut blocks_of_a = range_sync_blocks(&a, split_slot + 1..=FORK_SLOT + 1);
+    let last_block_of_a = blocks_of_a.pop().unwrap();
     sync(&a, &b, split_slot + 1..=first_epoch_end).await;
     assert_eq!(a.head_block_root(), b.head_block_root());
     let state_root_a = head_a.beacon_block.state_root();
@@ -467,6 +391,11 @@ async fn late_registrations_on_two_branches() {
         assert_shared_caches(node, head_b.beacon_block_root, state_b);
     };
     check_both(&a);
+    // Node B gets branch A too, and keeps its own head. The new validators of the leftover deposits
+    // have the same indices on both branches.
+    import(&b, blocks_of_a).await.unwrap();
+    assert_eq!(a.head_block_root(), b.head_block_root());
+    check_both(&b);
 
     // The node restarts.
     a.chain.persist_fork_choice().unwrap();
@@ -541,6 +470,11 @@ async fn late_registrations_on_two_branches() {
         assert_indices(&b, &upgraded, &on_a);
         assert_indices(&b, state_a, &on_a);
     }
+    // It gets no more blocks of branch A, since a late registration only creates its validator once
+    // a block after the split is finalized.
+    let _ = import(&b, vec![last_block_of_a]).await;
+    assert!(!b.chain.block_is_known_to_fork_choice(&root_a));
+    assert_indices(&b, &b.get_current_state(), &on_b);
     // A state takes nothing over from a finalized state of the other branch.
     for (mut state, finalized, indices) in [
         (state.clone(), state_a, on_b.as_slice()),

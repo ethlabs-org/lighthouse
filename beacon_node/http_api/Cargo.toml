@@ -66,6 +66,7 @@ genesis = { workspace = true }
 proto_array = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+xmss = { workspace = true }
 
 [[test]]
 name = "bn_http_api_tests"
