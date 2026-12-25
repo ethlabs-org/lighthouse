@@ -268,6 +268,16 @@ fn get_execution_proof<T: BeaconChainTypes>(
             execution_requests: envelope.message.execution_requests,
         }
         .tree_hash_root(),
+        // The Heze request has the same containers as the Izar one.
+        SignedExecutionPayloadEnvelope::Heze(envelope) => {
+            types::execution::NewPayloadRequestIzar::<T::EthSpec> {
+                execution_payload: envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: envelope.message.execution_requests,
+            }
+            .tree_hash_root()
+        }
         SignedExecutionPayloadEnvelope::Izar(envelope) => {
             types::execution::NewPayloadRequestIzar::<T::EthSpec> {
                 execution_payload: envelope.message.payload,

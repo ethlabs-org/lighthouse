@@ -911,12 +911,12 @@ mod tests {
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
         AttestationData, BeaconBlock, BeaconBlockHeader, ChainSpec, Epoch, EthSpec,
-        ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeIzar, ForkName,
-        IndexedAttestationGloas, IndexedAttestationIzar, LightClientFinalityUpdateFulu,
+        ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar,
+        ForkName, IndexedAttestationGloas, IndexedAttestationIzar, LightClientFinalityUpdateFulu,
         LightClientHeaderFulu, LightClientOptimisticUpdateFulu, PayloadAttestationData,
         SignedBeaconBlockHeader, SignedBeaconBlockHeaderIzar, SignedExecutionPayloadEnvelopeGloas,
-        SignedExecutionPayloadEnvelopeIzar, Slot, Spec, SyncAggregate, VoluntaryExit,
-        XmssSignature, data::DataColumnSubnetId,
+        SignedExecutionPayloadEnvelopeHeze, SignedExecutionPayloadEnvelopeIzar, Slot, Spec,
+        SyncAggregate, VoluntaryExit, XmssSignature, data::DataColumnSubnetId,
     };
 
     type E = Spec;
@@ -951,6 +951,11 @@ mod tests {
                 message: ExecutionPayloadEnvelopeGloas::empty(),
                 signature: Signature::empty(),
             });
+        let heze_envelope =
+            SignedExecutionPayloadEnvelope::<E>::Heze(SignedExecutionPayloadEnvelopeHeze {
+                message: ExecutionPayloadEnvelopeHeze::empty(),
+                signature: Signature::empty(),
+            });
         let izar_envelope =
             SignedExecutionPayloadEnvelope::<E>::Izar(SignedExecutionPayloadEnvelopeIzar {
                 message: ExecutionPayloadEnvelopeIzar::empty(),
@@ -959,8 +964,8 @@ mod tests {
 
         for (fork, envelope, other_envelope) in [
             (ForkName::Gloas, &gloas_envelope, &izar_envelope),
-            (ForkName::Heze, &gloas_envelope, &izar_envelope),
-            (ForkName::Izar, &izar_envelope, &gloas_envelope),
+            (ForkName::Heze, &heze_envelope, &gloas_envelope),
+            (ForkName::Izar, &izar_envelope, &heze_envelope),
         ] {
             let spec = fork.make_genesis_spec(E::default_spec());
             let fork_context = ForkContext::new::<E>(Slot::new(0), Hash256::ZERO, &spec);

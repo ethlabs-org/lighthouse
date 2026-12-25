@@ -279,20 +279,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                             }
                         })?;
                     }
-                    // [New in Izar] The envelope of an Izar block carries an XMSS signature, and the
-                    // envelope of no other block does. The peer chooses the type that an
-                    // envelope decodes as, so a BLS signature must not stand in for it.
-                    let is_izar_envelope = matches!(
-                        envelope.envelope().as_ref(),
-                        SignedExecutionPayloadEnvelope::Izar(_)
-                    );
-                    if is_izar_envelope != block.fork_name_unchecked().izar_enabled() {
+                    let block_fork_name = block.fork_name_unchecked();
+                    if !envelope.envelope().is_of_fork(block_fork_name) {
                         return Err(HistoricalBlockError::InvalidEnvelope {
                             block_root,
                             reason: "envelope is not of the fork of its block".to_string(),
                         });
                     }
-                    if is_izar_envelope
+                    if block_fork_name.izar_enabled()
                         || envelope.envelope().builder_index() == BUILDER_INDEX_SELF_BUILD
                     {
                         envelopes_to_verify.push((
@@ -408,14 +402,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         for (envelope_block_root, signed_envelope, proposer_index, epoch) in &envelopes_to_verify {
             let fork = self.spec.fork_at_epoch(*epoch);
             match signed_envelope.as_ref() {
-                SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                SignedExecutionPayloadEnvelope::Gloas(_)
+                | SignedExecutionPayloadEnvelope::Heze(_) => {
                     let pubkey = pubkey_cache.get(*proposer_index as usize).ok_or(
                         HistoricalBlockError::MissingProposerPubkey {
                             block_root: *envelope_block_root,
                             proposer_index: *proposer_index,
                         },
                     )?;
-                    if !signed_envelope.verify_signature(
+                    if !signed_envelope.verify_bls_signature(
                         pubkey,
                         &fork,
                         self.genesis_validators_root,

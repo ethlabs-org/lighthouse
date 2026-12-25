@@ -427,6 +427,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
         // The client decodes the variant that the consensus version names.
         let consensus_version = match envelope {
             ExecutionPayloadEnvelope::Gloas(_) => ForkName::Gloas,
+            ExecutionPayloadEnvelope::Heze(_) => ForkName::Heze,
             ExecutionPayloadEnvelope::Izar(_) => ForkName::Izar,
         };
 

@@ -70,7 +70,8 @@ pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN: LazyLock<usize> =
 pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX: LazyLock<usize> =
     LazyLock::new(SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::max_size);
 
-/// The Izar envelope carries an XMSS signature and more request lists than the Gloas envelope.
+/// The Izar envelope carries an XMSS signature and more request lists than the Gloas envelope. The
+/// Heze envelope has the same request lists with a BLS signature.
 pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_IZAR_MAX: LazyLock<usize> =
     LazyLock::new(SignedExecutionPayloadEnvelopeIzar::<MainnetEthSpec>::max_size);
 
@@ -171,7 +172,7 @@ pub fn rpc_block_limits_by_fork(current_fork: ForkName) -> RpcLimits {
 ///
 /// Note: As for blocks, the limits account for the envelopes of all previous valid forks.
 pub fn rpc_payload_limits(current_fork: ForkName) -> RpcLimits {
-    if current_fork.izar_enabled() {
+    if current_fork.heze_enabled() {
         RpcLimits::new(
             *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, // Gloas envelope is smaller than Izar envelopes
             *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_IZAR_MAX, // Izar envelope is larger than Gloas envelopes

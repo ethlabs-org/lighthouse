@@ -133,8 +133,7 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<(), EnvelopeProcessingError> {
     envelope_verify!(
-        matches!(signed_envelope, SignedExecutionPayloadEnvelope::Izar(_))
-            == spec.fork_name_at_slot::<E>(slot).izar_enabled(),
+        signed_envelope.is_of_fork(spec.fork_name_at_slot::<E>(slot)),
         EnvelopeProcessingError::ForkMismatch
     );
     let envelope = signed_envelope.message();
@@ -256,8 +255,8 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
     // order of the spec's `verify_execution_payload_envelope`.
     if verify_signatures.is_true() {
         let is_signature_valid = match signed_envelope {
-            SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
-                signed_envelope.verify_signature_with_state(state, spec)?
+            SignedExecutionPayloadEnvelope::Gloas(_) | SignedExecutionPayloadEnvelope::Heze(_) => {
+                signed_envelope.verify_bls_signature_with_state(state, spec)?
             }
             SignedExecutionPayloadEnvelope::Izar(signed_envelope) => {
                 execution_payload_envelope_xmss_signature_set(state, signed_envelope, spec)

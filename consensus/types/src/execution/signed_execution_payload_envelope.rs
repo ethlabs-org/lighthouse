@@ -1,10 +1,10 @@
 use crate::{
     Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
     ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
-    ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsIzar, ExecutionRequestsRef,
-    Fork, ForkName, ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals,
-    SignedRoot, Slot, Uint256,
+    ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef,
+    ExecutionPayloadEnvelopeRefMut, ExecutionPayloadGloas, ExecutionRequestsGloas,
+    ExecutionRequestsIzar, ExecutionRequestsRef, Fork, ForkName, ForkVersionDecode, Hash256,
+    ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot, Uint256,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
     pq::{XmssPublicKey, XmssSignature, xmss_verify},
 };
@@ -21,10 +21,10 @@ use tree_hash_derive::TreeHash;
 /// An `ExecutionPayloadEnvelope` and a signature from its builder, or from the proposer of the
 /// beacon block if it built the payload itself.
 ///
-/// The `Gloas` variant, used from Gloas through Heze, carries a BLS signature. The `Izar` variant
-/// carries an XMSS signature.
+/// The `Gloas` and `Heze` variants carry a BLS signature. The `Izar` variant carries an XMSS
+/// signature.
 #[superstruct(
-    variants(Gloas, Izar),
+    variants(Gloas, Heze, Izar),
     variant_attributes(
         derive(
             Debug,
@@ -70,9 +70,11 @@ use tree_hash_derive::TreeHash;
 pub struct SignedExecutionPayloadEnvelope<E: EthSpec> {
     #[superstruct(only(Gloas), partial_getter(rename = "message_gloas"))]
     pub message: ExecutionPayloadEnvelopeGloas<E>,
+    #[superstruct(only(Heze), partial_getter(rename = "message_heze"))]
+    pub message: ExecutionPayloadEnvelopeHeze<E>,
     #[superstruct(only(Izar), partial_getter(rename = "message_izar"))]
     pub message: ExecutionPayloadEnvelopeIzar<E>,
-    #[superstruct(only(Gloas))]
+    #[superstruct(only(Gloas, Heze))]
     pub signature: Signature,
     // [Modified in Izar]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
@@ -88,6 +90,10 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPaylo
             SignedExecutionPayloadEnvelopeIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(Self::Izar)
+        } else if context.heze_enabled() {
+            SignedExecutionPayloadEnvelopeHeze::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(Self::Heze)
         } else {
             SignedExecutionPayloadEnvelopeGloas::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
@@ -109,8 +115,11 @@ impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelope<E> {
             | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
                 "unsupported fork for SignedExecutionPayloadEnvelope: {fork_name}",
             ))),
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas => {
                 SignedExecutionPayloadEnvelopeGloas::from_ssz_bytes(bytes).map(Self::Gloas)
+            }
+            ForkName::Heze => {
+                SignedExecutionPayloadEnvelopeHeze::from_ssz_bytes(bytes).map(Self::Heze)
             }
             ForkName::Izar => {
                 SignedExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar)
@@ -142,6 +151,28 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
         )
     }
 
+    /// The signed envelope of `message` with a BLS signature. Returns `None` for an Izar envelope.
+    pub fn from_message_bls(
+        message: ExecutionPayloadEnvelope<E>,
+        signature: Signature,
+    ) -> Option<Self> {
+        match message {
+            ExecutionPayloadEnvelope::Gloas(message) => {
+                Some(Self::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message,
+                    signature,
+                }))
+            }
+            ExecutionPayloadEnvelope::Heze(message) => {
+                Some(Self::Heze(SignedExecutionPayloadEnvelopeHeze {
+                    message,
+                    signature,
+                }))
+            }
+            ExecutionPayloadEnvelope::Izar(_) => None,
+        }
+    }
+
     pub fn slot(&self) -> Slot {
         self.message().slot()
     }
@@ -169,6 +200,48 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
     pub fn block_hash(&self) -> ExecutionBlockHash {
         self.payload().block_hash
     }
+
+    /// Whether the envelope has the type of the envelopes of `fork_name`. A peer chooses the type
+    /// that its envelope decodes as, so this must hold for the fork of the envelope's block.
+    pub fn is_of_fork(&self, fork_name: ForkName) -> bool {
+        match self {
+            Self::Gloas(_) => fork_name == ForkName::Gloas,
+            Self::Heze(_) => fork_name == ForkName::Heze,
+            Self::Izar(_) => fork_name.izar_enabled(),
+        }
+    }
+
+    /// Verify the BLS signature of an envelope from before Izar. An Izar envelope has none.
+    pub fn verify_bls_signature(
+        &self,
+        pubkey: &PublicKey,
+        fork: &Fork,
+        genesis_validators_root: Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
+        match self {
+            Self::Gloas(envelope) => {
+                envelope.verify_signature(pubkey, fork, genesis_validators_root, spec)
+            }
+            Self::Heze(envelope) => {
+                envelope.verify_signature(pubkey, fork, genesis_validators_root, spec)
+            }
+            Self::Izar(_) => false,
+        }
+    }
+
+    /// Like [`Self::verify_bls_signature`], with the key drawn from `state`.
+    pub fn verify_bls_signature_with_state(
+        &self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+    ) -> Result<bool, BeaconStateError> {
+        match self {
+            Self::Gloas(envelope) => envelope.verify_signature_with_state(state, spec),
+            Self::Heze(envelope) => envelope.verify_signature_with_state(state, spec),
+            Self::Izar(_) => Ok(false),
+        }
+    }
 }
 
 impl<'a, E: EthSpec> SignedExecutionPayloadEnvelopeRef<'a, E> {
@@ -182,83 +255,96 @@ impl<'a, E: EthSpec> SignedExecutionPayloadEnvelopeRef<'a, E> {
     }
 }
 
-impl<E: EthSpec> SignedExecutionPayloadEnvelopeGloas<E> {
-    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
-    pub fn min_size() -> usize {
-        Self {
-            message: ExecutionPayloadEnvelopeGloas::empty(),
-            signature: Signature::empty(),
+/// The Gloas and Heze envelopes, which carry BLS signatures.
+macro_rules! impl_bls_signed_envelope {
+    ($signed_envelope:ident, $envelope:ident) => {
+        impl<E: EthSpec> $signed_envelope<E> {
+            /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
+            pub fn min_size() -> usize {
+                Self {
+                    message: $envelope::empty(),
+                    signature: Signature::empty(),
+                }
+                .as_ssz_bytes()
+                .len()
+            }
+
+            /// Returns the maximum SSZ-encoded size.
+            #[allow(clippy::arithmetic_side_effects)]
+            pub fn max_size() -> usize {
+                // Signature is fixed-size, so the variable-length delta is entirely from the envelope.
+                Self::min_size() + $envelope::<E>::max_size() - $envelope::<E>::min_size()
+            }
+
+            pub fn slot(&self) -> Slot {
+                self.message.slot()
+            }
+
+            pub fn epoch(&self) -> Epoch {
+                self.slot().epoch(E::slots_per_epoch())
+            }
+
+            /// Verify `self.signature`.
+            pub fn verify_signature(
+                &self,
+                pubkey: &PublicKey,
+                fork: &Fork,
+                genesis_validators_root: Hash256,
+                spec: &ChainSpec,
+            ) -> bool {
+                // Signed envelopes using the new BeaconBuilder domain per the spec:
+                // https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.1/specs/gloas/beacon-chain.md#new-verify_execution_payload_envelope_signature
+                let domain = spec.get_domain(
+                    self.epoch(),
+                    Domain::BeaconBuilder,
+                    fork,
+                    genesis_validators_root,
+                );
+
+                let message = self.message.signing_root(domain);
+
+                self.signature.verify(pubkey, message)
+            }
+
+            /// Verify `self.signature` using keys drawn from the beacon state.
+            pub fn verify_signature_with_state(
+                &self,
+                state: &BeaconState<E>,
+                spec: &ChainSpec,
+            ) -> Result<bool, BeaconStateError> {
+                let builder_index = self.message.builder_index;
+
+                let pubkey_bytes = if builder_index == BUILDER_INDEX_SELF_BUILD {
+                    let validator_index = state.latest_block_header().proposer_index;
+                    state.get_validator(validator_index as usize)?.pubkey
+                } else {
+                    state.get_builder(builder_index)?.pubkey
+                };
+
+                // TODO(gloas): Could use pubkey cache on state here, but it probably isn't worth
+                // it because this function is rarely used. Almost always the envelope should be signature
+                // verified prior to consensus code running.
+                let pubkey = pubkey_bytes.decompress()?;
+
+                Ok(self.verify_signature(
+                    &pubkey,
+                    &spec.fork_at_epoch(self.epoch()),
+                    state.genesis_validators_root(),
+                    spec,
+                ))
+            }
         }
-        .as_ssz_bytes()
-        .len()
-    }
-
-    /// Returns the maximum SSZ-encoded size.
-    #[allow(clippy::arithmetic_side_effects)]
-    pub fn max_size() -> usize {
-        // Signature is fixed-size, so the variable-length delta is entirely from the envelope.
-        Self::min_size() + ExecutionPayloadEnvelopeGloas::<E>::max_size()
-            - ExecutionPayloadEnvelopeGloas::<E>::min_size()
-    }
-
-    pub fn slot(&self) -> Slot {
-        self.message.slot()
-    }
-
-    pub fn epoch(&self) -> Epoch {
-        self.slot().epoch(E::slots_per_epoch())
-    }
-
-    /// Verify `self.signature`.
-    pub fn verify_signature(
-        &self,
-        pubkey: &PublicKey,
-        fork: &Fork,
-        genesis_validators_root: Hash256,
-        spec: &ChainSpec,
-    ) -> bool {
-        // Signed envelopes using the new BeaconBuilder domain per the spec:
-        // https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.1/specs/gloas/beacon-chain.md#new-verify_execution_payload_envelope_signature
-        let domain = spec.get_domain(
-            self.epoch(),
-            Domain::BeaconBuilder,
-            fork,
-            genesis_validators_root,
-        );
-
-        let message = self.message.signing_root(domain);
-
-        self.signature.verify(pubkey, message)
-    }
-
-    /// Verify `self.signature` using keys drawn from the beacon state.
-    pub fn verify_signature_with_state(
-        &self,
-        state: &BeaconState<E>,
-        spec: &ChainSpec,
-    ) -> Result<bool, BeaconStateError> {
-        let builder_index = self.message.builder_index;
-
-        let pubkey_bytes = if builder_index == BUILDER_INDEX_SELF_BUILD {
-            let validator_index = state.latest_block_header().proposer_index;
-            state.get_validator(validator_index as usize)?.pubkey
-        } else {
-            state.get_builder(builder_index)?.pubkey
-        };
-
-        // TODO(gloas): Could use pubkey cache on state here, but it probably isn't worth
-        // it because this function is rarely used. Almost always the envelope should be signature
-        // verified prior to consensus code running.
-        let pubkey = pubkey_bytes.decompress()?;
-
-        Ok(self.verify_signature(
-            &pubkey,
-            &spec.fork_at_epoch(self.epoch()),
-            state.genesis_validators_root(),
-            spec,
-        ))
-    }
+    };
 }
+
+impl_bls_signed_envelope!(
+    SignedExecutionPayloadEnvelopeGloas,
+    ExecutionPayloadEnvelopeGloas
+);
+impl_bls_signed_envelope!(
+    SignedExecutionPayloadEnvelopeHeze,
+    ExecutionPayloadEnvelopeHeze
+);
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelopeIzar<E> {
     /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
@@ -437,7 +523,7 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 /// Each variant is the summary of the variant of `SignedExecutionPayloadEnvelope` with its
 /// name.
 #[superstruct(
-    variants(Gloas, Izar),
+    variants(Gloas, Heze, Izar),
     variant_attributes(derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)),
     cast_error(
         ty = "BeaconStateError",
@@ -455,7 +541,7 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub payload_header: ExecutionPayloadHeaderGloas<E>,
     #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_izar"))]
     pub execution_requests: ExecutionRequestsIzar<E>,
     #[superstruct(getter(copy))]
     pub builder_index: u64,
@@ -463,7 +549,7 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub beacon_block_root: Hash256,
     #[superstruct(getter(copy))]
     pub parent_beacon_block_root: Hash256,
-    #[superstruct(only(Gloas))]
+    #[superstruct(only(Gloas, Heze))]
     pub signature: Signature,
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
     pub signature: XmssSignature,
@@ -476,20 +562,26 @@ impl<E: EthSpec> Decode for SignedExecutionPayloadEnvelopeSummary<E> {
 
     /// Decodes the variant that `bytes` encodes, which a database reader cannot tell otherwise.
     ///
-    /// The encoding of either variant starts with the offset of `payload_header`, which is the
-    /// length of the variant's fixed-length part. The signatures of the variants differ in
-    /// length, so their offsets differ, and no bytes decode as both variants.
+    /// The encoding of a variant starts with the offset of `payload_header`, which is the length
+    /// of the variant's fixed-length part. The Izar signature has another length than the BLS
+    /// signature, so its offset differs from the others. In the same way, `execution_requests`
+    /// starts with an offset that counts its lists, five in Gloas and seven in Heze. So no bytes
+    /// decode as two variants.
     fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
         SignedExecutionPayloadEnvelopeSummaryGloas::from_ssz_bytes(bytes)
             .map(Self::Gloas)
             .or_else(|gloas_error| {
-                SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes)
-                    .map(Self::Izar)
-                    .map_err(|izar_error| {
-                        ssz::DecodeError::BytesInvalid(format!(
-                            "neither variant of SignedExecutionPayloadEnvelopeSummary: \
-                             Gloas: {gloas_error:?}, Izar: {izar_error:?}"
-                        ))
+                SignedExecutionPayloadEnvelopeSummaryHeze::from_ssz_bytes(bytes)
+                    .map(Self::Heze)
+                    .or_else(|heze_error| {
+                        SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes)
+                            .map(Self::Izar)
+                            .map_err(|izar_error| {
+                                ssz::DecodeError::BytesInvalid(format!(
+                                    "no variant of SignedExecutionPayloadEnvelopeSummary: Gloas: \
+                                     {gloas_error:?}, Heze: {heze_error:?}, Izar: {izar_error:?}"
+                                ))
+                            })
                     })
             })
     }
@@ -502,6 +594,16 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
         match envelope {
             SignedExecutionPayloadEnvelope::Gloas(envelope) => {
                 Self::Gloas(SignedExecutionPayloadEnvelopeSummaryGloas {
+                    payload_header: (&envelope.message.payload).into(),
+                    execution_requests: envelope.message.execution_requests.clone(),
+                    builder_index: envelope.message.builder_index,
+                    beacon_block_root: envelope.message.beacon_block_root,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    signature: envelope.signature.clone(),
+                })
+            }
+            SignedExecutionPayloadEnvelope::Heze(envelope) => {
+                Self::Heze(SignedExecutionPayloadEnvelopeSummaryHeze {
                     payload_header: (&envelope.message.payload).into(),
                     execution_requests: envelope.message.execution_requests.clone(),
                     builder_index: envelope.message.builder_index,
@@ -529,6 +631,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
     pub fn execution_requests(&self) -> ExecutionRequestsRef<'_, E> {
         match self {
             Self::Gloas(summary) => ExecutionRequestsRef::Gloas(&summary.execution_requests),
+            Self::Heze(summary) => ExecutionRequestsRef::Izar(&summary.execution_requests),
             Self::Izar(summary) => ExecutionRequestsRef::Izar(&summary.execution_requests),
         }
     }
@@ -559,6 +662,23 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
                 );
                 SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
                     message: ExecutionPayloadEnvelopeGloas {
+                        payload,
+                        execution_requests: summary.execution_requests,
+                        builder_index: summary.builder_index,
+                        beacon_block_root: summary.beacon_block_root,
+                        parent_beacon_block_root: summary.parent_beacon_block_root,
+                    },
+                    signature: summary.signature,
+                })
+            }
+            Self::Heze(summary) => {
+                let payload = summary.payload_header.into_payload(
+                    transactions,
+                    withdrawals,
+                    block_access_list,
+                );
+                SignedExecutionPayloadEnvelope::Heze(SignedExecutionPayloadEnvelopeHeze {
+                    message: ExecutionPayloadEnvelopeHeze {
                         payload,
                         execution_requests: summary.execution_requests,
                         builder_index: summary.builder_index,
@@ -613,6 +733,11 @@ mod tests {
         ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeGloas<Spec>);
     }
 
+    mod heze {
+        use super::*;
+        ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeHeze<Spec>);
+    }
+
     mod izar {
         use super::*;
         ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeIzar<Spec>);
@@ -626,92 +751,60 @@ mod tests {
         SignedExecutionPayloadEnvelope::Izar(test_arbitrary_instance())
     }
 
+    fn heze_envelope() -> SignedExecutionPayloadEnvelope<Spec> {
+        SignedExecutionPayloadEnvelope::Heze(test_arbitrary_instance())
+    }
+
+    fn envelopes_by_fork() -> [(ForkName, SignedExecutionPayloadEnvelope<Spec>); 3] {
+        [
+            (ForkName::Gloas, gloas_envelope()),
+            (ForkName::Heze, heze_envelope()),
+            (ForkName::Izar, izar_envelope()),
+        ]
+    }
+
     #[test]
     fn decodes_by_fork() {
-        let gloas = gloas_envelope();
-        let pq = izar_envelope();
-
-        for fork_name in [ForkName::Gloas, ForkName::Heze] {
-            assert_eq!(
-                SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
-                    &gloas.as_ssz_bytes(),
-                    fork_name
-                ),
-                Ok(gloas.clone())
-            );
-            assert!(
-                SignedExecutionPayloadEnvelope::<Spec>::from_ssz_bytes_by_fork(
-                    &pq.as_ssz_bytes(),
-                    fork_name
-                )
-                .is_err()
-            );
+        for (envelope_fork, envelope) in envelopes_by_fork() {
+            for fork_name in [
+                ForkName::Fulu,
+                ForkName::Gloas,
+                ForkName::Heze,
+                ForkName::Izar,
+            ] {
+                let decoded = SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                    &envelope.as_ssz_bytes(),
+                    fork_name,
+                );
+                if fork_name == envelope_fork {
+                    assert_eq!(decoded, Ok(envelope.clone()));
+                } else {
+                    assert!(decoded.is_err(), "{envelope_fork} as {fork_name}");
+                }
+            }
         }
-        assert_eq!(
-            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
-                &pq.as_ssz_bytes(),
-                ForkName::Izar
-            ),
-            Ok(pq.clone())
-        );
-        assert!(
-            SignedExecutionPayloadEnvelope::<Spec>::from_ssz_bytes_by_fork(
-                &gloas.as_ssz_bytes(),
-                ForkName::Izar
-            )
-            .is_err()
-        );
-        assert!(
-            SignedExecutionPayloadEnvelope::<Spec>::from_ssz_bytes_by_fork(
-                &gloas.as_ssz_bytes(),
-                ForkName::Fulu
-            )
-            .is_err()
-        );
     }
 
     #[test]
     fn context_deserializes_by_fork() {
-        let gloas = gloas_envelope();
-        let pq = izar_envelope();
-
-        for fork_name in [ForkName::Gloas, ForkName::Heze] {
-            assert_eq!(
-                SignedExecutionPayloadEnvelope::<Spec>::context_deserialize(
-                    serde_json::to_value(&gloas).unwrap(),
-                    fork_name
-                )
-                .unwrap(),
-                gloas
-            );
-            assert!(
-                SignedExecutionPayloadEnvelope::<Spec>::context_deserialize(
-                    serde_json::to_value(&pq).unwrap(),
-                    fork_name
-                )
-                .is_err()
-            );
+        for (envelope_fork, envelope) in envelopes_by_fork() {
+            for fork_name in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
+                let decoded = SignedExecutionPayloadEnvelope::<Spec>::context_deserialize(
+                    serde_json::to_value(&envelope).unwrap(),
+                    fork_name,
+                );
+                if fork_name == envelope_fork {
+                    assert_eq!(decoded.unwrap(), envelope);
+                } else {
+                    assert!(decoded.is_err(), "{envelope_fork} as {fork_name}");
+                }
+            }
         }
-        assert_eq!(
-            SignedExecutionPayloadEnvelope::<Spec>::context_deserialize(
-                serde_json::to_value(&pq).unwrap(),
-                ForkName::Izar
-            )
-            .unwrap(),
-            pq
-        );
-        assert!(
-            SignedExecutionPayloadEnvelope::<Spec>::context_deserialize(
-                serde_json::to_value(&gloas).unwrap(),
-                ForkName::Izar
-            )
-            .is_err()
-        );
     }
 
     #[test]
     fn untagged_json_round_trips() {
-        for envelope in [gloas_envelope(), izar_envelope()] {
+        for envelope in [gloas_envelope(), heze_envelope(), izar_envelope()] {
             let json = serde_json::to_string(&envelope).unwrap();
             assert_eq!(
                 serde_json::from_str::<SignedExecutionPayloadEnvelope<Spec>>(&json).unwrap(),
@@ -722,7 +815,7 @@ mod tests {
 
     #[test]
     fn accessors_read_either_variant() {
-        for envelope in [gloas_envelope(), izar_envelope()] {
+        for envelope in [gloas_envelope(), heze_envelope(), izar_envelope()] {
             let message = envelope.message();
             assert_eq!(envelope.slot(), message.payload().slot_number);
             assert_eq!(
@@ -776,7 +869,7 @@ mod tests {
 
     #[test]
     fn summary_round_trips_either_variant() {
-        for envelope in [gloas_envelope(), izar_envelope()] {
+        for envelope in [gloas_envelope(), heze_envelope(), izar_envelope()] {
             let summary = SignedExecutionPayloadEnvelopeSummary::from(&envelope);
             assert_eq!(summary.slot(), envelope.slot());
             assert_eq!(summary.block_hash(), envelope.block_hash());

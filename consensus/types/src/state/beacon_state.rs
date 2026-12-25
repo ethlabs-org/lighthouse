@@ -47,7 +47,10 @@ use crate::{
         FINALIZED_ROOT_INDEX, FINALIZED_ROOT_INDEX_ELECTRA, NEXT_SYNC_COMMITTEE_FIELD_INDEX,
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
-    pq::{AttestingSet, AttestingSetIndices, AttestingValidators, VrfRoot, XmssPublicKey},
+    pq::{
+        AttestingSet, AttestingSetIndices, AttestingValidators, BuilderPqRegistration,
+        ValidatorPqRegistration, VrfRoot, XmssPublicKey,
+    },
     state::{
         BlockRootsIter, BuildersGloas, BuildersIzar, BuildersMut, BuildersRef, CommitteeCache,
         EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
@@ -115,6 +118,7 @@ pub enum BeaconStateError {
     CommitteeCachesOutOfBounds(usize),
     ParticipationOutOfBounds(usize),
     InactivityScoresOutOfBounds(usize),
+    PqRegistrationOutOfBounds(usize),
     TooManyValidators,
     InsufficientValidators,
     InsufficientRandaoMixes,
@@ -133,7 +137,7 @@ pub enum BeaconStateError {
         cache_len: usize,
         registry_len: usize,
     },
-    UnsupportedIzarMigration,
+    InvalidPqRegistration,
     AttestingSetUnknown {
         epoch: Epoch,
     },
@@ -455,11 +459,13 @@ impl From<BeaconStateHash> for Hash256 {
                 )),
                 num_fields(all()),
             ),
+            // `active_fields(width=48, gaps=(8, 9, 10, 28))`: without the eth1 fields (8, 9, 10)
+            // and `deposit_requests_start_index` (28).
             tree_hash(
                 struct_behaviour = "progressive_container",
                 active_fields(
-                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+                    1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
                 )
             )
         ),
@@ -542,15 +548,15 @@ where
     #[compare_fields(as_iter)]
     pub historical_roots: List<Hash256, E::HistoricalRootsLimit>,
 
-    // Ethereum 1.0 chain data, removed in Izar (EIP-8015)
-    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
+    // Ethereum 1.0 chain data, removed in Heze (EIP-8015)
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas))]
     #[metastruct(exclude_from(tree_lists))]
     pub eth1_data: Eth1Data,
-    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas))]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub eth1_data_votes: List<Eth1Data, E::SlotsPerEth1VotingPeriod>,
     #[superstruct(
-        only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+        only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas),
         partial_getter(copy)
     )]
     #[metastruct(exclude_from(tree_lists))]
@@ -729,8 +735,8 @@ where
     pub historical_summaries: List<HistoricalSummary, E::HistoricalRootsLimit>,
 
     // Electra
-    // Removed in Izar (EIP-8015)
-    #[superstruct(only(Electra, Fulu, Gloas, Heze), partial_getter(copy))]
+    // Removed in Heze (EIP-8015)
+    #[superstruct(only(Electra, Fulu, Gloas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub deposit_requests_start_index: u64,
@@ -851,6 +857,18 @@ where
     #[superstruct(only(Izar), partial_getter(rename = "ptc_window_izar"))]
     #[serde(with = "ssz_types::serde_utils::vec_of_quoted_u64_fixed_vec")]
     pub ptc_window: Vector<FixedVector<u64, E::PtcSizeIzar>, E::PtcWindowLength>,
+
+    // Heze
+    /// The post-quantum keys that validators registered for the upgrade to Izar, and the
+    /// consolidations that they registered instead of a key. Removed in Izar.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Heze))]
+    pub validator_pq_registrations: ProgressiveList<ValidatorPqRegistration>,
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Heze))]
+    pub builder_pq_registrations: ProgressiveList<BuilderPqRegistration>,
 
     // Izar
     /// The attesting sets of the previous, current and next epochs, each at the position of
@@ -1707,8 +1725,18 @@ impl<E: EthSpec> BeaconState<E> {
             // directly required is during the fork to Fulu itself
             // (`upgrade_to_fulu`/`initialize_proposer_lookahead`), in which case the state is not
             // yet the Fulu variant, and we omit the check.
-            if self.fork_name_unchecked().fulu_enabled() {
-                let dependent_slot = spec.proposer_shuffling_decision_slot::<E>(epoch);
+            //
+            // The upgrade to Izar computes the proposers of `current_epoch` and `next_epoch` again,
+            // in the first slot of its epoch, from a state that has the Izar variant. It replaces
+            // the proposers that Heze computed for its epoch with the usual lookahead.
+            let is_izar_upgrade = self.fork_name_unchecked().izar_enabled()
+                && spec.izar_fork_epoch == Some(current_epoch)
+                && self.slot() == current_epoch.start_slot(E::slots_per_epoch());
+            if self.fork_name_unchecked().fulu_enabled() && !is_izar_upgrade {
+                let dependent_slot = epoch
+                    .saturating_sub(spec.min_seed_lookahead)
+                    .start_slot(E::slots_per_epoch())
+                    .saturating_sub(1_u64);
                 if self.slot() != dependent_slot {
                     return Err(
                         BeaconStateError::ComputeProposerIndicesInsufficientLookahead {
@@ -3953,7 +3981,22 @@ impl<E: EthSpec> BeaconState<E> {
         let base_cache_is_superior = base_pubkey_cache.len() > pubkey_cache.len();
 
         if current_cache_is_incomplete && base_cache_is_compatible && base_cache_is_superior {
-            *pubkey_cache = base_pubkey_cache.clone();
+            // The upgrade to Izar gives every validator another key, and around it two branches can
+            // have different validators at the same index. Only reuse the map if all its keys are
+            // the keys of `self`, otherwise `update_pubkey_cache` builds a new one.
+            let base_pubkey_cache = base_pubkey_cache.clone();
+            let izar_enabled = self.fork_name_unchecked().izar_enabled();
+            let is_reusable = izar_enabled == base.fork_name_unchecked().izar_enabled()
+                && (!izar_enabled
+                    || self
+                        .validators()
+                        .iter()
+                        .zip(base.validators().iter())
+                        .take(base_pubkey_cache.len())
+                        .all(|(ours, theirs)| ours.pubkey == theirs.pubkey));
+            if is_reusable {
+                *self.pubkey_cache_mut() = base_pubkey_cache;
+            }
         }
 
         // Use committee caches from `base` if they are relevant.
@@ -4261,8 +4304,21 @@ impl<E: EthSpec> ForkVersionDecode for BeaconState<E> {
 
 /// The `active_fields` of the progressive-container `BeaconState` variants (EIP-7688).
 ///
-/// Must match the `active_fields` attribute on the Gloas and Heze variants.
+/// Must match the `active_fields` attribute on the Gloas variant.
 pub const BEACON_STATE_ACTIVE_FIELDS: [bool; 46] = [true; 46];
+
+/// The `active_fields` of the Heze `BeaconState`: `active_fields(width=48, gaps=(8, 9, 10, 28))`.
+///
+/// Must match the `active_fields` attribute on the Heze variant.
+pub const BEACON_STATE_ACTIVE_FIELDS_HEZE: [bool; 48] = {
+    let mut fields = [true; 48];
+    fields[8] = false;
+    fields[9] = false;
+    fields[10] = false;
+    fields[28] = false;
+    fields
+};
+
 /// The `active_fields` of the Izar `BeaconState`: `active_fields(width=50, gaps=(8, 9, 10, 22, 23,
 /// 28, 46, 47))`.
 ///
@@ -4414,27 +4470,24 @@ impl<E: EthSpec> BeaconState<E> {
         field_index: usize,
         leaves: &[Hash256],
     ) -> Result<Vec<Hash256>, BeaconStateError> {
-        // The Izar state has inactive fields, so `field_index` can exceed the number of leaves.
-        let fork_name = self.fork_name_unchecked();
-        let in_bounds = if fork_name.izar_enabled() {
-            BEACON_STATE_ACTIVE_FIELDS_IZAR
-                .get(field_index)
-                .copied()
-                .unwrap_or(false)
-        } else {
-            field_index < leaves.len()
+        // [Modified in Gloas:EIP7688] the state is a progressive container.
+        let active_fields: Option<&[bool]> = match self {
+            Self::Gloas(_) => Some(&BEACON_STATE_ACTIVE_FIELDS),
+            Self::Heze(_) => Some(&BEACON_STATE_ACTIVE_FIELDS_HEZE),
+            Self::Izar(_) => Some(&BEACON_STATE_ACTIVE_FIELDS_IZAR),
+            _ => None,
+        };
+        // From Heze on the state has inactive fields, so `field_index` can exceed the number of
+        // leaves.
+        let in_bounds = match active_fields {
+            Some(active_fields) => active_fields.get(field_index).copied().unwrap_or(false),
+            None => field_index < leaves.len(),
         };
         if !in_bounds {
             return Err(BeaconStateError::IndexNotSupported(field_index));
         }
 
-        // [Modified in Gloas:EIP7688] the state is a progressive container.
-        if fork_name.gloas_enabled() {
-            let active_fields: &[bool] = if fork_name.izar_enabled() {
-                &BEACON_STATE_ACTIVE_FIELDS_IZAR
-            } else {
-                &BEACON_STATE_ACTIVE_FIELDS
-            };
+        if let Some(active_fields) = active_fields {
             return Ok(merkle_proof::progressive_container_proof(
                 leaves,
                 active_fields,
@@ -4633,7 +4686,10 @@ mod progressive_container_tests {
             BeaconStateGloas::<MainnetEthSpec>::NUM_FIELDS
         );
         assert_eq!(
-            BEACON_STATE_ACTIVE_FIELDS.len(),
+            BEACON_STATE_ACTIVE_FIELDS_HEZE
+                .iter()
+                .filter(|active| **active)
+                .count(),
             BeaconStateHeze::<MainnetEthSpec>::NUM_FIELDS
         );
     }

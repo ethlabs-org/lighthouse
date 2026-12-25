@@ -135,6 +135,19 @@ impl CommitteeCache {
         let active_validator_indices = state.get_active_validator_indices_unchecked(epoch)?;
 
         if active_validator_indices.is_empty() {
+            // The upgrade to Izar leaves the attesting set of the epoch before it empty, so that
+            // epoch has empty committees in the first Izar epoch.
+            if state.fork_name_unchecked().izar_enabled() && epoch < state.current_epoch() {
+                return Ok(Arc::new(CommitteeCache {
+                    initialized_epoch: Some(epoch),
+                    shuffling: vec![],
+                    shuffling_positions: vec![<_>::default(); state.validators().len()],
+                    committees_per_slot: E::get_committee_count_per_slot(0, spec)
+                        .map_err(BeaconStateError::ArithError)?
+                        as u64,
+                    slots_per_epoch: E::slots_per_epoch(),
+                }));
+            }
             return Err(BeaconStateError::InsufficientValidators);
         }
 

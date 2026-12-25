@@ -7,8 +7,8 @@ use ssz_types::FixedVector;
 use tree_hash_derive::TreeHash;
 use typenum::U80;
 
-/// Registration requests are carried in the Izar commitment even though their
-/// handlers only run before the fork.
+/// Registration requests are processed in Heze (EIP-8483). Izar still commits to them, but
+/// does not process them.
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
 #[context_deserialize(ForkName)]
@@ -32,7 +32,7 @@ pub struct BuilderPqRegistrationRequest {
     pub pq_data: Bytes40,
 }
 
-mod quoted_u16 {
+pub(super) mod quoted_u16 {
     use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(value: &u16, serializer: S) -> Result<S::Ok, S::Error> {

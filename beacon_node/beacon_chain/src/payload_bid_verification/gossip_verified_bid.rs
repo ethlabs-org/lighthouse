@@ -244,14 +244,8 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
             parent_block_hash: bid.parent_block_hash,
         })?;
 
-    let builder_exits = match &parent_summary {
-        types::SignedExecutionPayloadEnvelopeSummary::Gloas(summary) => {
-            &summary.execution_requests.builder_exits[..]
-        }
-        types::SignedExecutionPayloadEnvelopeSummary::Izar(summary) => {
-            &summary.execution_requests.builder_exits[..]
-        }
-    };
+    let requests = parent_summary.execution_requests();
+    let builder_exits = requests.builder_exits()?;
     Ok(builder_exit_requested(builder, builder_exits))
 }
 

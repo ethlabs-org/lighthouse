@@ -203,6 +203,23 @@ fn initialize_ptc_window<E: EthSpec>(
 
     let empty_previous_epoch = vec![FixedVector::<u64, E::PTCSize>::from_elem(0); slots_per_epoch];
     let mut ptcs = empty_previous_epoch;
+    for ptc in compute_ptcs_with_lookahead(state, spec)? {
+        ptcs.push(FixedVector::new(ptc)?);
+    }
+
+    *state.ptc_window_gloas_mut()? = Vector::new(ptcs)?;
+
+    Ok(())
+}
+
+/// Compute the PTC of each slot of the current epoch and the `MIN_SEED_LOOKAHEAD` epochs after
+/// it.
+pub(super) fn compute_ptcs_with_lookahead<E: EthSpec>(
+    state: &BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<Vec<Vec<u64>>, Error> {
+    let slots_per_epoch = E::slots_per_epoch() as usize;
+    let mut ptcs = vec![];
 
     // Collect the effective balances once, as looking up each candidate in the tree is slow.
     let effective_balances: Vec<u64> = state
@@ -221,15 +238,11 @@ fn initialize_ptc_window<E: EthSpec>(
             let slot = start_slot.safe_add(i as u64)?;
             let ptc =
                 state.compute_ptc_with_cache(slot, &committee_cache, &effective_balances, spec)?;
-            let ptc_u64: Vec<u64> = ptc.into_iter().map(|v| v as u64).collect();
-            let entry = FixedVector::new(ptc_u64)?;
-            ptcs.push(entry);
+            ptcs.push(ptc.into_iter().map(|v| v as u64).collect());
         }
     }
 
-    *state.ptc_window_gloas_mut()? = Vector::new(ptcs)?;
-
-    Ok(())
+    Ok(ptcs)
 }
 
 /// Applies any pending deposit for builders, effectively onboarding builders at the fork.

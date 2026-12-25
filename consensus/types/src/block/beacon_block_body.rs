@@ -60,8 +60,16 @@ pub const BLOB_KZG_COMMITMENTS_INDEX: usize = 11;
 
 /// The `active_fields` of the progressive-container `BeaconBlockBody` variants (EIP-7688).
 ///
-/// Must match the `active_fields` attribute on the Gloas and Heze variants.
+/// Must match the `active_fields` attribute on the Gloas variant.
 pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS: [bool; 13] = [true; 13];
+
+/// The `active_fields` of the Heze `BeaconBlockBody`, which has no `eth1_data` (1) and no
+/// `deposits` (6) (EIP-8015).
+///
+/// Must match the `active_fields` attribute on the Heze variant.
+pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE: [bool; 13] = [
+    true, false, true, true, true, true, false, true, true, true, true, true, true,
+];
 
 /// The `active_fields` of the Izar `BeaconBlockBody`: `active_fields(width=13, gaps=(1, 6, 7, 8, 9,
 /// 11))`.
@@ -118,7 +126,7 @@ pub const BEACON_BLOCK_BODY_ACTIVE_FIELDS_IZAR: [bool; 13] = [
             metastruct(mappings(beacon_block_body_heze_fields(groups(fields)))),
             tree_hash(
                 struct_behaviour = "progressive_container",
-                active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+                active_fields(1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1)
             )
         ),
         Izar(
@@ -154,8 +162,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     /// [Modified in Izar] The RANDAO reveal is the proposer's VRF proof for the slot.
     #[superstruct(only(Izar), partial_getter(rename = "randao_reveal_izar"))]
     pub randao_reveal: VrfProof,
-    /// [Removed in Izar:EIP8015]
-    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
+    /// [Removed in Heze:EIP8015]
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas))]
     pub eth1_data: Eth1Data,
     pub graffiti: Graffiti,
     #[superstruct(
@@ -211,8 +219,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     /// asserts `len(body.deposits) == 0`. The `U0` limit enforces this in the type, so the list
     /// is always empty.
     ///
-    /// [Removed in Izar:EIP8015]
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "deposits_progressive"))]
+    /// [Removed in Heze:EIP8015]
+    #[superstruct(only(Gloas), partial_getter(rename = "deposits_progressive"))]
     pub deposits: ProgressiveVariableList<Deposit, U0>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
@@ -278,10 +286,13 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     #[superstruct(only(Gloas, Heze))]
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas))]
     pub parent_execution_requests: ExecutionRequestsGloas<E>,
-    /// [Modified in Izar]
-    #[superstruct(only(Izar), partial_getter(rename = "parent_execution_requests_izar"))]
+    /// [Modified in Heze:EIP8483] Izar has the same requests container.
+    #[superstruct(
+        only(Heze, Izar),
+        partial_getter(rename = "parent_execution_requests_izar")
+    )]
     pub parent_execution_requests: ExecutionRequestsIzar<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze, Izar))]
     #[metastruct(exclude_from(fields))]
@@ -474,7 +485,10 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
                 (
                     &signed_bid.message,
                     signed_bid.signature.tree_hash_root(),
-                    &BEACON_BLOCK_BODY_ACTIVE_FIELDS,
+                    match self {
+                        Self::Heze(_) => &BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE,
+                        _ => &BEACON_BLOCK_BODY_ACTIVE_FIELDS,
+                    },
                 )
             }
         };
@@ -589,7 +603,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
     /// The block's legacy deposits.
     ///
     /// This is a slice because the list's limit differs by fork: it is `MaxDeposits` pre-Gloas
-    /// and zero from Gloas onwards. An Izar body has no deposits (EIP-8015).
+    /// and zero from Gloas onwards. Heze and Izar bodies have no deposits (EIP-8015).
     pub fn deposits(&self) -> &'a [Deposit] {
         match self {
             Self::Base(body) => &body.deposits[..],
@@ -600,7 +614,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             Self::Electra(body) => &body.deposits[..],
             Self::Fulu(body) => &body.deposits[..],
             Self::Gloas(body) => &body.deposits[..],
-            Self::Heze(body) => &body.deposits[..],
+            Self::Heze(_) => &[],
             Self::Izar(_) => &[],
         }
     }
@@ -810,7 +824,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
 
     /// Append a deposit to the block body.
     ///
-    /// Returns an error for an Izar body, which has no deposits.
+    /// Returns an error for a Heze or Izar body, which has no deposits.
     pub fn deposits_push(&mut self, deposit: Deposit) -> Result<(), BeaconStateError> {
         match self {
             Self::Base(body) => body
@@ -845,17 +859,13 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
                 .deposits
                 .push(deposit)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Heze(body) => body
-                .deposits
-                .push(deposit)
-                .map_err(BeaconStateError::SszTypesError),
-            Self::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+            Self::Heze(_) | Self::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 
     /// Replace the deposits list with the given deposits.
     ///
-    /// Returns an error for an Izar body, which has no deposits.
+    /// Returns an error for a Heze or Izar body, which has no deposits.
     pub fn set_deposits_from_iter(
         &mut self,
         deposits: impl IntoIterator<Item = Deposit>,
@@ -893,11 +903,9 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
                 body.deposits = ssz::TryFromIter::try_from_iter(deposits)
                     .map_err(BeaconStateError::SszTypesError)?;
             }
-            Self::Heze(body) => {
-                body.deposits = ssz::TryFromIter::try_from_iter(deposits)
-                    .map_err(BeaconStateError::SszTypesError)?;
+            Self::Heze(_) | Self::Izar(_) => {
+                return Err(BeaconStateError::IncorrectStateVariant);
             }
-            Self::Izar(_) => return Err(BeaconStateError::IncorrectStateVariant),
         }
         Ok(())
     }
@@ -1070,12 +1078,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, BlindedPayload<E>>>
     fn from(body: BeaconBlockBodyHeze<E, BlindedPayload<E>>) -> Self {
         let BeaconBlockBodyHeze {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -1087,12 +1093,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, BlindedPayload<E>>>
 
         BeaconBlockBodyHeze {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -1481,12 +1485,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, FullPayload<E>>>
     fn from(body: BeaconBlockBodyHeze<E, FullPayload<E>>) -> Self {
         let BeaconBlockBodyHeze {
             randao_reveal,
-            eth1_data,
             graffiti,
             proposer_slashings,
             attester_slashings,
             attestations,
-            deposits,
             voluntary_exits,
             sync_aggregate,
             bls_to_execution_changes,
@@ -1499,12 +1501,10 @@ impl<E: EthSpec> From<BeaconBlockBodyHeze<E, FullPayload<E>>>
         (
             BeaconBlockBodyHeze {
                 randao_reveal,
-                eth1_data,
                 graffiti,
                 proposer_slashings,
                 attester_slashings,
                 attestations,
-                deposits,
                 voluntary_exits,
                 sync_aggregate,
                 bls_to_execution_changes,

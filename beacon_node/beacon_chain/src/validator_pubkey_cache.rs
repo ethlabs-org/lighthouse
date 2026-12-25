@@ -289,6 +289,17 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         state: &BeaconState<T::EthSpec>,
         pubkey: &PublicKeyBytes,
     ) -> Option<usize> {
+        // The upgrade to Izar replaces the key at every index, and this cache keeps the BLS keys of
+        // the validators that were finalized before it, so only the state knows an Izar key.
+        if state.fork_name_unchecked().izar_enabled() {
+            let validators = state.validators();
+            if state.pubkey_cache().len() == validators.len() {
+                return state.pubkey_cache().get(pubkey);
+            }
+            return validators
+                .iter()
+                .position(|validator| validator.pubkey == *pubkey);
+        }
         if let Some(index) = self.get_index(pubkey) {
             return (index < state.validators().len()).then_some(index);
         }
@@ -369,13 +380,16 @@ impl<'a, T: BeaconChainTypes> HeadPubkeys<'a, T> {
         if !self.contains_index(i) {
             return None;
         }
-        self.pubkey_cache.get_pubkey_bytes(i).copied().or_else(|| {
-            self.head
-                .beacon_state
-                .validators()
-                .get(i)
-                .map(|validator| validator.pubkey)
-        })
+        let state = &self.head.beacon_state;
+        let from_state = || state.validators().get(i).map(|validator| validator.pubkey);
+        // The cache keeps the BLS key of a validator that was finalized before the upgrade to Izar.
+        if state.fork_name_unchecked().izar_enabled() {
+            return from_state();
+        }
+        self.pubkey_cache
+            .get_pubkey_bytes(i)
+            .copied()
+            .or_else(from_state)
     }
 
     /// Returns `true` if the head state contains a validator with index `i`.

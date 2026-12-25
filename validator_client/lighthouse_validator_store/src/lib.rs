@@ -25,12 +25,12 @@ use types::{
     ExecutionPayloadEnvelope, Fork, FullPayload, Graffiti, Hash256, PayloadAttestationData,
     PayloadAttestationMessage, PayloadAttestationMessageIzar, ProposerPreferences, SelectionProof,
     SignedAggregateAndProof, SignedBeaconBlock, SignedContributionAndProof,
-    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas,
-    SignedExecutionPayloadEnvelopeIzar, SignedProposerPreferences, SignedProposerPreferencesIzar,
-    SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit, SingleAttestation,
-    SingleAttestationIzar, Slot, SyncAggregatorSelectionData, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
-    VoluntaryExit, VrfProof, graffiti::GraffitiString,
+    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeIzar, SignedProposerPreferences,
+    SignedProposerPreferencesIzar, SignedRoot, SignedValidatorRegistrationData,
+    SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar, Slot,
+    SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
+    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VoluntaryExit, VrfProof,
+    graffiti::GraffitiString,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
@@ -1636,12 +1636,8 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await
             .map_err(Error::SpecificError)?;
 
-        let ExecutionPayloadEnvelope::Gloas(message) = envelope else {
-            return Err(Error::UnsupportedBlockSignature);
-        };
-        Ok(SignedExecutionPayloadEnvelope::Gloas(
-            SignedExecutionPayloadEnvelopeGloas { message, signature },
-        ))
+        SignedExecutionPayloadEnvelope::from_message_bls(envelope, signature)
+            .ok_or(Error::UnsupportedBlockSignature)
     }
 
     async fn sign_proposer_preferences(

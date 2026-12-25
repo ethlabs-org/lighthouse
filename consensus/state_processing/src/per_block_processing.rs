@@ -45,6 +45,7 @@ pub mod errors;
 mod is_valid_indexed_attestation;
 mod is_valid_indexed_payload_attestation;
 pub mod izar;
+pub mod pq_registrations;
 pub mod process_operations;
 pub mod signature_sets;
 pub mod tests;
@@ -230,7 +231,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
-    if !fork_name.izar_enabled() {
+    if !fork_name.heze_enabled() {
         process_eth1_data(state, block.body().eth1_data()?)?;
     }
     process_operations(
@@ -624,6 +625,11 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         .message
         .parent_block_hash;
     let parent_bid = state.latest_execution_payload_bid()?;
+
+    if let Ok(requests) = block.body().parent_execution_requests_izar() {
+        return process_parent_execution_payload_heze(state, bid_parent_block_hash, requests, spec);
+    }
+
     let requests = block.body().parent_execution_requests()?;
 
     if bid_parent_block_hash != parent_bid.block_hash {
@@ -646,6 +652,53 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     );
 
     apply_parent_execution_payload(state, requests, spec)
+}
+
+/// The spec's `process_parent_execution_payload` of Heze.
+fn process_parent_execution_payload_heze<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    bid_parent_block_hash: ExecutionBlockHash,
+    requests: &ExecutionRequestsIzar<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let parent_bid = state.latest_execution_payload_bid()?;
+
+    if bid_parent_block_hash != parent_bid.block_hash {
+        // Parent was EMPTY -- no execution requests expected
+        block_verify!(
+            *requests == ExecutionRequestsIzar::default(),
+            BlockProcessingError::NonEmptyParentExecutionRequests
+        );
+        return Ok(());
+    }
+
+    let requests_root = if spec.fork_name_at_slot::<E>(parent_bid.slot).heze_enabled() {
+        requests.tree_hash_root()
+    } else {
+        // Parent was FULL before the fork -- its bid commits to the Gloas type
+        block_verify!(
+            requests.validator_pq_registrations.is_empty()
+                && requests.builder_pq_registrations.is_empty(),
+            BlockProcessingError::PreForkParentPqRegistrationRequests
+        );
+        ExecutionRequestsGloas::<E> {
+            deposits: requests.deposits.clone(),
+            withdrawals: requests.withdrawals.clone(),
+            consolidations: requests.consolidations.clone(),
+            builder_deposits: requests.builder_deposits.clone(),
+            builder_exits: requests.builder_exits.clone(),
+        }
+        .tree_hash_root()
+    };
+    block_verify!(
+        requests_root == parent_bid.execution_requests_root,
+        BlockProcessingError::ExecutionRequestsRootMismatch {
+            expected: parent_bid.execution_requests_root,
+            found: requests_root,
+        }
+    );
+
+    apply_parent_execution_payload_heze(state, requests, spec)
 }
 
 /// Apply the parent execution payload's deferred effects to the state.
@@ -677,9 +730,43 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     finish_parent_execution_payload(state, &parent_bid)
 }
 
-/// Applies the deferred effects of the parent's execution payload, whose execution requests are
-/// of the type of the fork of its envelope: `apply_parent_execution_payload` for those of
-/// Gloas, `izar::apply_parent_execution_payload_izar` for those of Izar.
+/// The spec's `apply_parent_execution_payload` of Heze, which also processes the PQ
+/// registration requests.
+pub fn apply_parent_execution_payload_heze<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &ExecutionRequestsIzar<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let parent_bid = ParentBidFields::from_state(state)?;
+
+    izar::verify_execution_request_list_lengths_izar(requests)?;
+
+    // Settle the builder payment before the requests so a builder exit is rejected while the
+    // payment is pending
+    settle_parent_builder_payment(state, &parent_bid)?;
+
+    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
+    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
+    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
+    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
+    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    pq_registrations::process_validator_pq_registration_requests(
+        state,
+        &requests.validator_pq_registrations,
+        spec,
+    )?;
+    pq_registrations::process_builder_pq_registration_requests(
+        state,
+        &requests.builder_pq_registrations,
+        spec,
+    )?;
+
+    finish_parent_execution_payload(state, &parent_bid)
+}
+
+/// Applies the deferred effects of the parent's execution payload to `state`, with the rules of
+/// the fork of `state`. `requests` have the type of the fork of the parent's envelope, or that of
+/// the fork of `state`.
 pub fn apply_parent_execution_requests<E: EthSpec>(
     state: &mut BeaconState<E>,
     requests: ExecutionRequestsRef<'_, E>,
@@ -689,8 +776,11 @@ pub fn apply_parent_execution_requests<E: EthSpec>(
         ExecutionRequestsRef::Gloas(requests) => {
             apply_parent_execution_payload(state, requests, spec)
         }
-        ExecutionRequestsRef::Izar(requests) => {
+        ExecutionRequestsRef::Izar(requests) if state.fork_name_unchecked().izar_enabled() => {
             izar::apply_parent_execution_payload_izar(state, requests, spec)
+        }
+        ExecutionRequestsRef::Izar(requests) => {
+            apply_parent_execution_payload_heze(state, requests, spec)
         }
         ExecutionRequestsRef::Electra(_) => Err(BlockProcessingError::BeaconStateError(
             BeaconStateError::IncorrectStateVariant,

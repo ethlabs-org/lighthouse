@@ -467,6 +467,15 @@ pub fn build_new_payload_request<'a, E: EthSpec, P: types::AbstractExecPayload<E
                 execution_requests: &envelope.message.execution_requests,
             })
         }
+        // The Heze request has the same containers as the Izar one.
+        SignedExecutionPayloadEnvelope::Heze(envelope) => {
+            execution_layer::NewPayloadRequest::Izar(execution_layer::NewPayloadRequestIzar {
+                execution_payload: &envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: &envelope.message.execution_requests,
+            })
+        }
         SignedExecutionPayloadEnvelope::Izar(envelope) => {
             execution_layer::NewPayloadRequest::Izar(execution_layer::NewPayloadRequestIzar {
                 execution_payload: &envelope.message.payload,

@@ -112,6 +112,11 @@ pub fn per_slot_processing<E: EthSpec>(
         // Izar.
         if spec.izar_fork_epoch == Some(state.current_epoch()) {
             upgrade_to_izar(state, spec)?;
+            // The upgrade drops the caches that epoch processing keeps up to date.
+            state
+                .build_all_caches(spec)
+                .map_err(EpochProcessingError::from)
+                .map_err(Error::EpochProcessingError)?;
         }
 
         // Additionally build all caches so that all valid states that are advanced always have

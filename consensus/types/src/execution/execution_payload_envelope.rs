@@ -18,14 +18,13 @@ use tree_hash_derive::TreeHash;
 /// An execution payload with the execution requests it produced, revealed by the builder of
 /// the beacon block `beacon_block_root`.
 ///
-/// The `Gloas` variant is used from Gloas through Heze. The `Izar` variant differs only in the
-/// type of its `execution_requests`.
+/// The variants differ only in the type of their `execution_requests`, which is the same in
+/// Heze and Izar.
 ///
-/// The enum deserializes only with a fork (`ContextDeserialize`): the JSON of a `Izar` envelope
-/// also reads as a `Gloas` envelope without its Izar-only request lists, so no untagged
-/// deserialization can tell the variants apart.
+/// The enum deserializes only with a fork (`ContextDeserialize`): a Heze envelope and an Izar
+/// envelope have the same JSON, so no untagged deserialization can tell the variants apart.
 #[superstruct(
-    variants(Gloas, Izar),
+    variants(Gloas, Heze, Izar),
     variant_attributes(
         derive(
             Debug,
@@ -75,8 +74,8 @@ pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     // [Modified in Gloas:EIP7688]
     #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsGloas<E>,
-    // [Modified in Izar]
-    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    // [Modified in Heze:EIP8483]
+    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_izar"))]
     pub execution_requests: ExecutionRequestsIzar<E>,
     #[superstruct(getter(copy))]
     #[serde(with = "serde_utils::quoted_u64")]
@@ -96,6 +95,10 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadEnve
             ExecutionPayloadEnvelopeIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(Self::Izar)
+        } else if context.heze_enabled() {
+            ExecutionPayloadEnvelopeHeze::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(Self::Heze)
         } else {
             ExecutionPayloadEnvelopeGloas::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
@@ -117,9 +120,10 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadEnvelope<E> {
             | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
                 "unsupported fork for ExecutionPayloadEnvelope: {fork_name}",
             ))),
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas => {
                 ExecutionPayloadEnvelopeGloas::from_ssz_bytes(bytes).map(Self::Gloas)
             }
+            ForkName::Heze => ExecutionPayloadEnvelopeHeze::from_ssz_bytes(bytes).map(Self::Heze),
             ForkName::Izar => ExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar),
         }
     }
@@ -171,43 +175,51 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeGloas<E> {
     }
 }
 
-impl<E: EthSpec> ExecutionPayloadEnvelopeIzar<E> {
-    /// Returns an empty envelope with all fields zeroed. Used for SSZ size calculations.
-    pub fn empty() -> Self {
-        Self {
-            payload: ExecutionPayloadGloas::default(),
-            execution_requests: ExecutionRequestsIzar::default(),
-            builder_index: 0,
-            beacon_block_root: Hash256::zero(),
-            parent_beacon_block_root: Hash256::zero(),
+/// The Heze and Izar envelopes have the same fields, so they share their size bounds.
+macro_rules! impl_envelope_with_registrations {
+    ($envelope:ident) => {
+        impl<E: EthSpec> $envelope<E> {
+            /// Returns an empty envelope with all fields zeroed. Used for SSZ size calculations.
+            pub fn empty() -> Self {
+                Self {
+                    payload: ExecutionPayloadGloas::default(),
+                    execution_requests: ExecutionRequestsIzar::default(),
+                    builder_index: 0,
+                    beacon_block_root: Hash256::zero(),
+                    parent_beacon_block_root: Hash256::zero(),
+                }
+            }
+
+            /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
+            pub fn min_size() -> usize {
+                Self::empty().as_ssz_bytes().len()
+            }
+
+            /// Returns the maximum SSZ-encoded size.
+            #[allow(clippy::arithmetic_side_effects)]
+            pub fn max_size() -> usize {
+                Self::min_size()
+                    + max_variable_size_gloas::<E>()
+                    // The builder requests and the request lists that are new in `ExecutionRequestsIzar`:
+                    + (E::max_builder_deposit_requests_per_payload()
+                        * <crate::BuilderDepositRequest as SszEncode>::ssz_fixed_len())
+                    + (E::max_builder_exit_requests_per_payload()
+                        * <crate::BuilderExitRequest as SszEncode>::ssz_fixed_len())
+                    + (E::max_validator_pq_registration_requests_per_payload()
+                        * <crate::ValidatorPqRegistrationRequest as SszEncode>::ssz_fixed_len())
+                    + (E::max_builder_pq_registration_requests_per_payload()
+                        * <crate::BuilderPqRegistrationRequest as SszEncode>::ssz_fixed_len())
+            }
+
+            pub fn slot(&self) -> Slot {
+                self.payload.slot_number
+            }
         }
-    }
-
-    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
-    pub fn min_size() -> usize {
-        Self::empty().as_ssz_bytes().len()
-    }
-
-    /// Returns the maximum SSZ-encoded size.
-    #[allow(clippy::arithmetic_side_effects)]
-    pub fn max_size() -> usize {
-        Self::min_size()
-            + max_variable_size_gloas::<E>()
-            // The builder requests and the request lists that are new in `ExecutionRequestsIzar`:
-            + (E::max_builder_deposit_requests_per_payload()
-                * <crate::BuilderDepositRequest as SszEncode>::ssz_fixed_len())
-            + (E::max_builder_exit_requests_per_payload()
-                * <crate::BuilderExitRequest as SszEncode>::ssz_fixed_len())
-            + (E::max_validator_pq_registration_requests_per_payload()
-                * <crate::ValidatorPqRegistrationRequest as SszEncode>::ssz_fixed_len())
-            + (E::max_builder_pq_registration_requests_per_payload()
-                * <crate::BuilderPqRegistrationRequest as SszEncode>::ssz_fixed_len())
-    }
-
-    pub fn slot(&self) -> Slot {
-        self.payload.slot_number
-    }
+    };
 }
+
+impl_envelope_with_registrations!(ExecutionPayloadEnvelopeHeze);
+impl_envelope_with_registrations!(ExecutionPayloadEnvelopeIzar);
 
 impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
     pub fn slot(&self) -> Slot {
@@ -236,6 +248,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
     pub fn execution_requests(&self) -> ExecutionRequestsRef<'a, E> {
         match self {
             Self::Gloas(envelope) => ExecutionRequestsRef::Gloas(&envelope.execution_requests),
+            Self::Heze(envelope) => ExecutionRequestsRef::Izar(&envelope.execution_requests),
             Self::Izar(envelope) => ExecutionRequestsRef::Izar(&envelope.execution_requests),
         }
     }
@@ -244,6 +257,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
     pub fn execution_requests_root(&self) -> Hash256 {
         match self {
             Self::Gloas(envelope) => envelope.execution_requests.tree_hash_root(),
+            Self::Heze(envelope) => envelope.execution_requests.tree_hash_root(),
             Self::Izar(envelope) => envelope.execution_requests.tree_hash_root(),
         }
     }
@@ -251,6 +265,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
 
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeGloas<E> {}
+impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeHeze<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeIzar<E> {}
 impl<'a, E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeRef<'a, E> {}
 
@@ -272,14 +287,20 @@ mod tests {
     #[test]
     fn decodes_by_fork() {
         let gloas: ExecutionPayloadEnvelopeGloas<Spec> = test_arbitrary_instance();
+        let heze: ExecutionPayloadEnvelopeHeze<Spec> = test_arbitrary_instance();
         let pq: ExecutionPayloadEnvelopeIzar<Spec> = test_arbitrary_instance();
 
-        for fork_name in [ForkName::Gloas, ForkName::Heze] {
-            assert_eq!(
-                ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&gloas.as_ssz_bytes(), fork_name),
-                Ok(ExecutionPayloadEnvelope::Gloas(gloas.clone()))
-            );
-        }
+        assert_eq!(
+            ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                &gloas.as_ssz_bytes(),
+                ForkName::Gloas
+            ),
+            Ok(ExecutionPayloadEnvelope::Gloas(gloas.clone()))
+        );
+        assert_eq!(
+            ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&heze.as_ssz_bytes(), ForkName::Heze),
+            Ok(ExecutionPayloadEnvelope::Heze(heze))
+        );
         assert_eq!(
             ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&pq.as_ssz_bytes(), ForkName::Izar),
             Ok(ExecutionPayloadEnvelope::Izar(pq.clone()))
@@ -296,18 +317,25 @@ mod tests {
     #[test]
     fn context_deserializes_by_fork() {
         let gloas: ExecutionPayloadEnvelopeGloas<Spec> = test_arbitrary_instance();
+        let heze: ExecutionPayloadEnvelopeHeze<Spec> = test_arbitrary_instance();
         let pq: ExecutionPayloadEnvelopeIzar<Spec> = test_arbitrary_instance();
 
-        for fork_name in [ForkName::Gloas, ForkName::Heze] {
-            assert_eq!(
-                ExecutionPayloadEnvelope::<Spec>::context_deserialize(
-                    serde_json::to_value(&gloas).unwrap(),
-                    fork_name
-                )
-                .unwrap(),
-                ExecutionPayloadEnvelope::Gloas(gloas.clone())
-            );
-        }
+        assert_eq!(
+            ExecutionPayloadEnvelope::<Spec>::context_deserialize(
+                serde_json::to_value(&gloas).unwrap(),
+                ForkName::Gloas
+            )
+            .unwrap(),
+            ExecutionPayloadEnvelope::Gloas(gloas.clone())
+        );
+        assert_eq!(
+            ExecutionPayloadEnvelope::<Spec>::context_deserialize(
+                serde_json::to_value(&heze).unwrap(),
+                ForkName::Heze
+            )
+            .unwrap(),
+            ExecutionPayloadEnvelope::Heze(heze)
+        );
         assert_eq!(
             ExecutionPayloadEnvelope::<Spec>::context_deserialize(
                 serde_json::to_value(&pq).unwrap(),

@@ -58,7 +58,10 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
-    process_deposits(state, block_body.deposits(), spec)?;
+    // [Modified in Heze:EIP8015] The block body has no legacy deposits.
+    if !state.fork_name_unchecked().heze_enabled() {
+        process_deposits(state, block_body.deposits(), spec)?;
+    }
     process_exits(
         state,
         &block_body.voluntary_exits()?.to_cow_slice(),

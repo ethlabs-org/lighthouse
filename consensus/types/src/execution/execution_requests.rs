@@ -35,8 +35,9 @@ pub type BuilderExitRequests<E> =
 ///
 /// The `Electra` variant is used from Electra through Fulu. The `Gloas` variant uses progressive
 /// lists (EIP-7688) with decoder limits, except for deposit requests which are unbounded. The
-/// builder request lists are new in Gloas (EIP-8282). The `Izar` variant adds the EIP-8483
-/// registration lists. They are committed to but not processed in Izar.
+/// builder request lists are new in Gloas (EIP-8282). The `Izar` variant is used from Heze on,
+/// since the two forks have the same container. It adds the EIP-8483 registration lists, which
+/// Heze processes and Izar only commits to.
 #[superstruct(
     variants(Electra, Gloas, Izar),
     variant_attributes(
@@ -128,7 +129,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.izar_enabled() {
+        if context.heze_enabled() {
             ExecutionRequestsIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Izar)
@@ -158,10 +159,10 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
             ForkName::Electra | ForkName::Fulu => {
                 ExecutionRequestsElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
-            ForkName::Gloas | ForkName::Heze => {
-                ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas)
+            ForkName::Gloas => ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas),
+            ForkName::Heze | ForkName::Izar => {
+                ExecutionRequestsIzar::from_ssz_bytes(bytes).map(Self::Izar)
             }
-            ForkName::Izar => ExecutionRequestsIzar::from_ssz_bytes(bytes).map(Self::Izar),
         }
     }
 }
@@ -491,27 +492,27 @@ mod izar_tests {
             ..Default::default()
         };
 
-        for fork_name in [ForkName::Gloas, ForkName::Heze] {
-            assert_eq!(
-                ExecutionRequests::from_ssz_bytes_by_fork(&gloas.as_ssz_bytes(), fork_name),
-                Ok(ExecutionRequests::Gloas(gloas.clone()))
-            );
-            assert!(
-                ExecutionRequests::<Spec>::from_ssz_bytes_by_fork(&izar.as_ssz_bytes(), fork_name)
-                    .is_err()
-            );
-        }
         assert_eq!(
-            ExecutionRequests::from_ssz_bytes_by_fork(&izar.as_ssz_bytes(), ForkName::Izar),
-            Ok(ExecutionRequests::Izar(izar.clone()))
+            ExecutionRequests::from_ssz_bytes_by_fork(&gloas.as_ssz_bytes(), ForkName::Gloas),
+            Ok(ExecutionRequests::Gloas(gloas.clone()))
         );
         assert!(
             ExecutionRequests::<Spec>::from_ssz_bytes_by_fork(
-                &gloas.as_ssz_bytes(),
-                ForkName::Izar
+                &izar.as_ssz_bytes(),
+                ForkName::Gloas
             )
             .is_err()
         );
+        for fork_name in [ForkName::Heze, ForkName::Izar] {
+            assert_eq!(
+                ExecutionRequests::from_ssz_bytes_by_fork(&izar.as_ssz_bytes(), fork_name),
+                Ok(ExecutionRequests::Izar(izar.clone()))
+            );
+            assert!(
+                ExecutionRequests::<Spec>::from_ssz_bytes_by_fork(&gloas.as_ssz_bytes(), fork_name)
+                    .is_err()
+            );
+        }
 
         let json = serde_json::to_value(&izar).unwrap();
         assert_eq!(

@@ -1076,9 +1076,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
         }
 
-        // [New in Izar] The same for the Izar lists, and the attestation signatures of the block,
-        // those of its attester slashings included, are within the limit. No SSZ type bounds
-        // their number, so it is checked before any signature is verified.
+        // The same for the request lists of Heze, which Izar keeps.
+        //
+        // [New in Izar] The attestation signatures of the block, those of its attester slashings
+        // included, are within the limit. No SSZ type bounds their number, so it is checked before
+        // any signature is verified.
         if let Ok(parent_execution_requests) =
             block.message().body().parent_execution_requests_izar()
         {
@@ -1086,6 +1088,8 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_execution_request_list_lengths_izar(parent_execution_requests)
                 .map_err(BlockError::PerBlockProcessingError)?;
+        }
+        if block.fork_name_unchecked().izar_enabled() {
             verify_signature_counts(block.message().body(), &chain.spec)
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_gossip_signature_lengths(block.message().body())

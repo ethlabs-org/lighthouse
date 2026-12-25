@@ -290,7 +290,12 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
         .make_block_with_envelope(parent_state, child_slot)
         .await;
     let body = block_contents.0.message().body();
-    assert_eq!(body.parent_execution_requests().unwrap(), &requests);
+    // The harness runs at Gloas or Heze, whose requests are different containers.
+    let withdrawals = match body.parent_execution_requests() {
+        Ok(parent_requests) => &parent_requests.withdrawals,
+        Err(_) => &body.parent_execution_requests_izar().unwrap().withdrawals,
+    };
+    assert_eq!(withdrawals, &requests.withdrawals);
     let included_exits: Vec<_> = body
         .voluntary_exits()
         .unwrap()

@@ -10,8 +10,8 @@ use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
     BeaconState, ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelopeRef, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelopeRef, ExecutionRequestsRef, Hash256, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
 use crate::payload_envelope_verification::observed_payload_envelopes::ObservedPayloadEnvelopes;
@@ -160,9 +160,9 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
 fn execution_request_list_bounds<E: EthSpec>(
     envelope: ExecutionPayloadEnvelopeRef<'_, E>,
 ) -> Vec<(&'static str, usize, usize)> {
-    match envelope {
-        ExecutionPayloadEnvelopeRef::Gloas(envelope) => {
-            let requests = &envelope.execution_requests;
+    match envelope.execution_requests() {
+        ExecutionRequestsRef::Electra(_) => vec![],
+        ExecutionRequestsRef::Gloas(requests) => {
             vec![
                 (
                     "withdrawal_requests",
@@ -186,8 +186,7 @@ fn execution_request_list_bounds<E: EthSpec>(
                 ),
             ]
         }
-        ExecutionPayloadEnvelopeRef::Izar(envelope) => {
-            let requests = &envelope.execution_requests;
+        ExecutionRequestsRef::Izar(requests) => {
             vec![
                 (
                     "withdrawal_requests",
@@ -391,7 +390,7 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
     let builder_index = signed_envelope.builder_index();
     let head = ctx.canonical_head.cached_head().snapshot;
     let is_valid = match signed_envelope {
-        SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+        SignedExecutionPayloadEnvelope::Gloas(_) | SignedExecutionPayloadEnvelope::Heze(_) => {
             let pubkey = if builder_index == BUILDER_INDEX_SELF_BUILD {
                 let proposer_index = proposer_from_lookahead(&head.beacon_state, slot)
                     .ok_or_else(|| rejected("proposer not in head lookahead"))?;
@@ -407,7 +406,12 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
                     .and_then(|builder| builder.pubkey.decompress().ok())
                     .ok_or_else(|| rejected("builder not in head state"))?
             };
-            envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+            signed_envelope.verify_bls_signature(
+                &pubkey,
+                &fork,
+                ctx.genesis_validators_root,
+                ctx.spec,
+            )
         }
         SignedExecutionPayloadEnvelope::Izar(envelope) => {
             let pubkey = if builder_index == BUILDER_INDEX_SELF_BUILD {
@@ -520,11 +524,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             .body()
             .execution_payload_bid()
             .map_err(|_| EnvelopeError::ForkMismatch)?;
-        if matches!(
-            signed_envelope.as_ref(),
-            SignedExecutionPayloadEnvelope::Izar(_)
-        ) != block.fork_name_unchecked().izar_enabled()
-        {
+        if !signed_envelope.is_of_fork(block.fork_name_unchecked()) {
             return Err(EnvelopeError::ForkMismatch);
         }
         verify_envelope_consistency(envelope, &block, execution_bid, latest_finalized_slot)?;
@@ -582,12 +582,13 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
 
             let proposer_index = block.message().proposer_index();
             let is_valid = match signed_envelope.as_ref() {
-                SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                SignedExecutionPayloadEnvelope::Gloas(_)
+                | SignedExecutionPayloadEnvelope::Heze(_) => {
                     let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
                     let pubkey = pubkeys
                         .get(proposer_index as usize)
                         .ok_or(EnvelopeError::UnknownValidator { proposer_index })?;
-                    signed_envelope.verify_signature(
+                    signed_envelope.verify_bls_signature(
                         &pubkey,
                         &fork,
                         ctx.genesis_validators_root,
@@ -621,9 +622,9 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 ctx.store,
             )?;
             let is_valid = match signed_envelope.as_ref() {
-                SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
-                    signed_envelope.verify_signature_with_state(&snapshot.pre_state, ctx.spec)?
-                }
+                SignedExecutionPayloadEnvelope::Gloas(_)
+                | SignedExecutionPayloadEnvelope::Heze(_) => signed_envelope
+                    .verify_bls_signature_with_state(&snapshot.pre_state, ctx.spec)?,
                 // [Modified in Izar] The XMSS signature of the builder, checked against the key
                 // that it registered. A builder that did not register has the zero key.
                 SignedExecutionPayloadEnvelope::Izar(signed_envelope) => {

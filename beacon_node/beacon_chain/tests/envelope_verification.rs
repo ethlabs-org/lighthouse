@@ -9,8 +9,8 @@ use eth2::types::EventKind;
 use proto_array::ExecutionStatus;
 use std::sync::Arc;
 use types::{
-    Address, BlockImportSource, Epoch, ExecPayload, ForkName, Hash256, Slot, Spec,
-    WithdrawalRequest,
+    Address, BlockImportSource, Epoch, ExecPayload, ForkName, Hash256,
+    SignedExecutionPayloadEnvelope, Slot, Spec, WithdrawalRequest,
 };
 
 type E = Spec;
@@ -224,10 +224,16 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
 
     let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
     let block_hash = signed_envelope.block_hash();
-    signed_envelope
-        .message
-        .execution_requests
-        .withdrawals
+    let withdrawals = match &mut signed_envelope {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+            &mut envelope.message.execution_requests.withdrawals
+        }
+        SignedExecutionPayloadEnvelope::Heze(envelope) => {
+            &mut envelope.message.execution_requests.withdrawals
+        }
+        SignedExecutionPayloadEnvelope::Izar(_) => panic!("the harness has no XMSS keys"),
+    };
+    withdrawals
         .push(WithdrawalRequest {
             source_address: Address::repeat_byte(0),
             validator_pubkey: PublicKeyBytes::empty(),
@@ -282,7 +288,7 @@ async fn gossip_checks_envelope_for_unknown_block() {
     ));
 
     let mut bad_signature = signed_envelope.clone();
-    bad_signature.signature = Signature::empty();
+    *bad_signature.signature_mut().unwrap() = Signature::empty();
     assert!(matches!(
         verify(bad_signature).await,
         Err(EnvelopeError::UnknownBlockEnvelopeRejected {
@@ -327,11 +333,12 @@ async fn rpc_and_http_reject_payload_block_hash_mismatch() {
 
         let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
         let block_hash = signed_envelope.block_hash();
-        signed_envelope
-            .message_gloas_mut()
-            .unwrap()
-            .payload
-            .extra_data = vec![0xff].try_into().unwrap();
+        let payload = match &mut signed_envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => &mut envelope.message.payload,
+            SignedExecutionPayloadEnvelope::Heze(envelope) => &mut envelope.message.payload,
+            SignedExecutionPayloadEnvelope::Izar(_) => panic!("the harness has no XMSS keys"),
+        };
+        payload.extra_data = vec![0xff].try_into().unwrap();
 
         let result = harness
             .chain

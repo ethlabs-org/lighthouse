@@ -345,9 +345,9 @@ pub struct GetPayloadResponse<E: EthSpec> {
         partial_getter(rename = "execution_requests_electra")
     )]
     pub requests: types::ExecutionRequestsElectra<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
+    #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub requests: types::ExecutionRequestsGloas<E>,
-    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_izar"))]
     pub requests: types::ExecutionRequestsIzar<E>,
 }
 
@@ -431,7 +431,7 @@ impl<E: EthSpec> From<GetPayloadResponse<E>>
                 ExecutionPayload::Heze(inner.execution_payload),
                 inner.block_value,
                 Some(inner.blobs_bundle),
-                Some(ExecutionRequests::Gloas(inner.requests)),
+                Some(ExecutionRequests::Izar(inner.requests)),
             ),
             GetPayloadResponse::Izar(inner) => (
                 ExecutionPayload::Izar(inner.execution_payload),

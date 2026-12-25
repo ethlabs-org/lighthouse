@@ -133,11 +133,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Some(SignedExecutionPayloadEnvelopeSummary::Izar(summary)) => {
                     summary.execution_requests.clone()
                 }
-                // The bid of a parent from before the upgrade commits to another type of
-                // execution requests. Izar is supported from genesis only.
+                // The first Izar block can build on the payload of a Heze block, whose execution
+                // requests have the same type.
+                Some(SignedExecutionPayloadEnvelopeSummary::Heze(summary)) => {
+                    summary.execution_requests.clone()
+                }
+                // The bid of a Gloas parent commits to another type of execution requests.
                 Some(SignedExecutionPayloadEnvelopeSummary::Gloas(_)) => {
                     return Err(BlockProductionError::InvalidBlockVariant(
-                        "Izar block on a parent payload from before the Izar fork".to_owned(),
+                        "Izar block on a parent payload from before the Heze fork".to_owned(),
                     ));
                 }
                 // Genesis has a bid but no separately published execution envelope.

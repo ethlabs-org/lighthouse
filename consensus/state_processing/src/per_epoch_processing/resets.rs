@@ -8,7 +8,7 @@ use types::state::BeaconState;
 pub fn process_eth1_data_reset<E: EthSpec>(
     state: &mut BeaconState<E>,
 ) -> Result<(), EpochProcessingError> {
-    if !state.fork_name_unchecked().izar_enabled()
+    if !state.fork_name_unchecked().heze_enabled()
         && state
             .slot()
             .safe_add(1)?

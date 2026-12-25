@@ -38,6 +38,17 @@ pub fn deposit_xmss_pubkey(pubkey: &PublicKeyBytes) -> Option<XmssPublicKey> {
     (!is_legacy_pubkey(pubkey)).then(|| pubkey_xmss_bytes(pubkey))
 }
 
+/// The XMSS public key that the upgrade to Izar gives a validator or a builder that did not
+/// register one, derived from its BLS public key. Nobody can sign with it.
+pub fn compute_legacy_xmss_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
+    XmssPublicKey::from(legacy_digest(pubkey, LEGACY_XMSS_PUBKEY_DOMAIN))
+}
+
+/// The VRF root that belongs to `compute_legacy_xmss_pubkey`.
+pub fn compute_legacy_vrf_root(pubkey: &PublicKeyBytes) -> super::VrfRoot {
+    super::VrfRoot::from(legacy_digest(pubkey, LEGACY_VRF_ROOT_DOMAIN))
+}
+
 /// Deposit keys of legacy BLS records commit to both the public key and credentials.
 /// An XMSS deposit already contains the key, following its eight-byte prefix.
 pub fn compute_deposit_pubkey(
@@ -61,17 +72,22 @@ pub fn compute_deposit_vrf_root(
     signature: &bls::SignatureBytes,
 ) -> super::VrfRoot {
     if is_legacy_pubkey(pubkey) {
-        let mut preimage = [0; 49];
-        preimage[..48].copy_from_slice(&pubkey.serialize());
-        preimage[48] = LEGACY_VRF_ROOT_DOMAIN;
-        super::VrfRoot::from(padded_digest(&preimage))
+        compute_legacy_vrf_root(pubkey)
     } else {
         super::VrfRoot::from_slice(&signature.serialize()[..40])
     }
 }
 
+const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0;
 const LEGACY_VRF_ROOT_DOMAIN: u8 = 1;
 const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 2;
+
+fn legacy_digest(pubkey: &PublicKeyBytes, domain: u8) -> [u8; 40] {
+    let mut preimage = [0; 49];
+    preimage[..48].copy_from_slice(&pubkey.serialize());
+    preimage[48] = domain;
+    padded_digest(&preimage)
+}
 
 fn padded_digest(preimage: &[u8]) -> [u8; 40] {
     let mut bytes = [0; 40];

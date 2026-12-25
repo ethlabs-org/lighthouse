@@ -963,11 +963,11 @@ mod tests {
     use types::{
         AttestationData, AttestationIzar, AttesterSlashingIzar, BeaconBlock, BeaconBlockAltair,
         BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader, DataColumnsByRootIdentifier,
-        EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeIzar,
-        FullPayload, IndexedAttestationIzar, KzgCommitment, KzgProof, MainnetEthSpec,
-        ProposerSlashingIzar, SignedBeaconBlockHeader, SignedBeaconBlockHeaderIzar,
-        SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeIzar, Slot, Spec,
-        XmssSignature,
+        EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
+        ExecutionPayloadEnvelopeIzar, FullPayload, IndexedAttestationIzar, KzgCommitment, KzgProof,
+        MainnetEthSpec, ProposerSlashingIzar, SignedBeaconBlockHeader, SignedBeaconBlockHeaderIzar,
+        SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeHeze,
+        SignedExecutionPayloadEnvelopeIzar, Slot, Spec, XmssSignature,
         consts::pq::XMSS_SIGNATURE_SIZE,
         data::{BlobIdentifier, Cell},
     };
@@ -2073,6 +2073,12 @@ mod tests {
                 signature: Signature::empty(),
             },
         ));
+        let heze_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Heze(
+            SignedExecutionPayloadEnvelopeHeze {
+                message: ExecutionPayloadEnvelopeHeze::empty(),
+                signature: Signature::empty(),
+            },
+        ));
         let izar_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Izar(
             SignedExecutionPayloadEnvelopeIzar {
                 message: ExecutionPayloadEnvelopeIzar::empty(),
@@ -2082,8 +2088,8 @@ mod tests {
 
         for (fork, envelope, other_envelope) in [
             (ForkName::Gloas, &gloas_envelope, &izar_envelope),
-            (ForkName::Heze, &gloas_envelope, &izar_envelope),
-            (ForkName::Izar, &izar_envelope, &gloas_envelope),
+            (ForkName::Heze, &heze_envelope, &gloas_envelope),
+            (ForkName::Izar, &izar_envelope, &heze_envelope),
         ] {
             let chain_spec = fork.make_genesis_spec(Spec::default_spec());
             for (protocol, response, other_response) in [
@@ -2133,19 +2139,23 @@ mod tests {
         assert!(gloas_min < izar_min);
         assert!(gloas_max < izar_max);
 
-        for fork in [ForkName::Gloas, ForkName::Heze] {
+        let heze_max = SignedExecutionPayloadEnvelopeHeze::<MainnetEthSpec>::max_size();
+        assert!(gloas_max < heze_max);
+        assert!(heze_max < izar_max);
+
+        let limits = rpc_payload_limits(ForkName::Gloas);
+        assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+        assert!(!limits.is_out_of_bounds(gloas_max, usize::MAX));
+        assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+        assert!(limits.is_out_of_bounds(gloas_max + 1, usize::MAX));
+
+        for fork in [ForkName::Heze, ForkName::Izar] {
             let limits = rpc_payload_limits(fork);
             assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
-            assert!(!limits.is_out_of_bounds(gloas_max, usize::MAX));
+            assert!(!limits.is_out_of_bounds(izar_max, usize::MAX));
             assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
-            assert!(limits.is_out_of_bounds(gloas_max + 1, usize::MAX));
+            assert!(limits.is_out_of_bounds(izar_max + 1, usize::MAX));
         }
-
-        let limits = rpc_payload_limits(ForkName::Izar);
-        assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
-        assert!(!limits.is_out_of_bounds(izar_max, usize::MAX));
-        assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
-        assert!(limits.is_out_of_bounds(izar_max + 1, usize::MAX));
     }
 
     // Test RPCResponse encoding/decoding for V2 messages

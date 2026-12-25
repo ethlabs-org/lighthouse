@@ -574,6 +574,11 @@ where
         self
     }
 
+    pub fn store_config(mut self, store_config: StoreConfig) -> Self {
+        self.store_config = Some(store_config);
+        self
+    }
+
     pub fn chain_config(mut self, chain_config: ChainConfig) -> Self {
         self.chain_config = Some(chain_config);
         self
@@ -1386,7 +1391,11 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
+            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot).heze_enabled() {
+                ExecutionRequestsIzar::<E>::default().tree_hash_root()
+            } else {
+                ExecutionRequestsGloas::<E>::default().tree_hash_root()
+            },
         };
 
         let builder_pubkey = state
@@ -1446,12 +1455,25 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let envelope = ExecutionPayloadEnvelopeGloas {
-            payload,
-            execution_requests: ExecutionRequestsGloas::default(),
-            builder_index: bid.builder_index,
-            beacon_block_root: block.canonical_root(),
-            parent_beacon_block_root: post_state.latest_block_header().parent_root,
+        let builder_index = bid.builder_index;
+        let beacon_block_root = block.canonical_root();
+        let parent_beacon_block_root = post_state.latest_block_header().parent_root;
+        let envelope = if post_state.fork_name_unchecked().heze_enabled() {
+            ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
+                payload,
+                execution_requests: ExecutionRequestsIzar::default(),
+                builder_index,
+                beacon_block_root,
+                parent_beacon_block_root,
+            })
+        } else {
+            ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+                payload,
+                execution_requests: ExecutionRequestsGloas::default(),
+                builder_index,
+                beacon_block_root,
+                parent_beacon_block_root,
+            })
         };
 
         let builder_pubkey = post_state
@@ -1471,10 +1493,8 @@ where
             post_state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
-        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
-            message: envelope,
-            signature,
-        })
+        SignedExecutionPayloadEnvelope::from_message_bls(envelope, signature)
+            .expect("BLS keys only sign pre-Izar envelopes")
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1655,14 +1675,11 @@ where
                 );
                 let message = envelope.signing_root(domain);
                 let signature = self.validator_keypairs[proposer_index].sk.sign(message);
-                let ExecutionPayloadEnvelope::Gloas(message) = Arc::unwrap_or_clone(envelope)
-                else {
-                    panic!("BLS harness requires Gloas envelope")
-                };
-                SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
-                    message,
+                SignedExecutionPayloadEnvelope::from_message_bls(
+                    Arc::unwrap_or_clone(envelope),
                     signature,
-                })
+                )
+                .expect("BLS keys only sign pre-Izar envelopes")
             });
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);

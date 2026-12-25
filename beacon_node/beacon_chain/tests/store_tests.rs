@@ -2214,45 +2214,6 @@ async fn heze_block_production_across_boundary() {
     );
 }
 
-/// A devnet configured with a live Izar transition must reject it without mutating the Heze state.
-#[tokio::test]
-async fn unsupported_izar_upgrade_preserves_heze_state() {
-    let gloas_fork_epoch = Epoch::new(1);
-    let heze_fork_epoch = Epoch::new(2);
-    let izar_fork_epoch = Epoch::new(3);
-    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
-    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    spec.izar_fork_epoch = Some(izar_fork_epoch);
-
-    let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, Default::default(), spec.clone());
-    let validators_keypairs =
-        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
-    let harness = TestHarness::builder(E::default())
-        .spec(spec.into())
-        .keypairs(validators_keypairs)
-        .fresh_disk_store(store)
-        .mock_execution_layer()
-        .build();
-    let all_validators = harness.get_all_validators();
-
-    let last_slot = izar_fork_epoch.start_slot(E::slots_per_epoch()) - 1;
-    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
-    let state = harness.get_current_state();
-    let (_, _, _, mut head_state) = harness
-        .add_attested_blocks_at_slots(state, &slots, &all_validators)
-        .await;
-
-    assert!(matches!(head_state, BeaconState::Heze(_)));
-    let before = head_state.canonical_root().unwrap();
-    assert_eq!(
-        state_processing::upgrade::upgrade_to_izar(&mut head_state, &harness.chain.spec),
-        Err(types::BeaconStateError::UnsupportedIzarMigration)
-    );
-    assert_eq!(head_state.canonical_root().unwrap(), before);
-}
-
 // Ensure blocks from abandoned forks are pruned from the Hot DB
 #[tokio::test]
 async fn prunes_abandoned_fork_between_two_finalized_checkpoints() {

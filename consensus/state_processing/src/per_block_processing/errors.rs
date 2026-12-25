@@ -121,6 +121,8 @@ pub enum BlockProcessingError {
     },
     /// Parent was not full but non-empty execution requests were provided
     NonEmptyParentExecutionRequests,
+    /// The parent is from before Heze, whose payloads have no PQ registration requests
+    PreForkParentPqRegistrationRequests,
     /// Each Izar vote needs one signature per participant, even within the block budget.
     IzarSignatureCountMismatch {
         signatures: usize,

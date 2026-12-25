@@ -91,6 +91,15 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
                     execution_requests: &envelope.message.execution_requests,
                 })
             }
+            // The Heze request has the same containers as the Izar one.
+            SignedExecutionPayloadEnvelope::Heze(envelope) => {
+                NewPayloadRequest::Izar(NewPayloadRequestIzar {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
             SignedExecutionPayloadEnvelope::Izar(envelope) => {
                 NewPayloadRequest::Izar(NewPayloadRequestIzar {
                     execution_payload: &envelope.message.payload,
