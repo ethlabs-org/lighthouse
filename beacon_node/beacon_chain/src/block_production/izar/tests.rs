@@ -3,8 +3,9 @@ use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType, HARNESS_GENESI
 use bls::PublicKeyBytes;
 use state_processing::per_epoch_processing::izar::initialize_attesting_sets;
 use types::{
-    Domain, ForkName, MinimalEthSpec, SignedRoot, compute_vrf_proof_root,
-    test_utils::izar::empty_izar_state_bytes, xmss_deposit_pubkey, xmss_sign,
+    Attestation, Domain, ForkName, MinimalEthSpec, SignedRoot, SingleAttestationIzar,
+    compute_vrf_proof_root, test_utils::izar::empty_izar_state_bytes, xmss_deposit_pubkey,
+    xmss_sign,
 };
 type E = MinimalEthSpec;
 type H = BeaconChainHarness<EphemeralHarnessType<E>>;
@@ -26,6 +27,91 @@ fn vrf_proof(slot: Slot) -> VrfProof {
             .collect();
     }
     proof
+}
+
+/// Let the committees of `slot` vote for the head. They sign at one leaf each time, which only tests
+/// may do.
+fn attest<'k>(
+    harness: &H,
+    secret_key: impl Fn(&PublicKeyBytes) -> &'k xmss::XmssSecretKey,
+    slot: Slot,
+) {
+    harness.set_current_slot(slot);
+    let chain = &harness.chain;
+    let mut state = harness.get_current_state();
+    complete_state_advance(&mut state, None, slot, None, &harness.spec).unwrap();
+    state.build_caches(&harness.spec).unwrap();
+    for committee in state.get_beacon_committees_at_slot(slot).unwrap() {
+        let Attestation::Izar(attestation) = chain
+            .produce_unaggregated_attestation(slot, committee.index)
+            .unwrap()
+        else {
+            panic!("wrong fork")
+        };
+        let data = attestation.data;
+        let domain = harness.spec.get_domain(
+            data.target.epoch,
+            Domain::BeaconAttester,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        for &index in committee.committee {
+            let secret_key = secret_key(&state.get_validator(index).unwrap().pubkey);
+            let vote = SingleAttestationIzar {
+                committee_index: committee.index,
+                attester_index: index as u64,
+                data: data.clone(),
+                signature: xmss_sign(secret_key, data.signing_root(domain), 0).unwrap(),
+            };
+            let verified = chain
+                .verify_single_attestation_izar_for_gossip(&vote, None)
+                .unwrap();
+            chain.apply_attestation_to_fork_choice(&verified).unwrap();
+            chain.add_to_single_attestation_pool(&verified);
+        }
+    }
+}
+
+/// Check that the caches that all states share give the committees and proposers of `state`, the
+/// state of `block_root`, in its current epoch and the next.
+fn assert_shared_caches(harness: &H, block_root: Hash256, state: &BeaconState<E>) {
+    let (chain, spec) = (&harness.chain, &harness.spec);
+    let state_root = state.clone().canonical_root().unwrap();
+    for epoch in [state.current_epoch(), state.current_epoch() + 1] {
+        let slots = || epoch.slot_iter(E::slots_per_epoch());
+        let shuffling = chain
+            .with_committee_cache(block_root, epoch, |shuffling, _| Ok(shuffling.clone()))
+            .unwrap();
+        assert_eq!(
+            shuffling.committee_cache,
+            state.initialize_committee_cache(epoch, spec).unwrap()
+        );
+        for slot in slots() {
+            assert_eq!(
+                shuffling.ptc_for_slot(slot).unwrap(),
+                state.get_ptc(slot, spec).unwrap()
+            );
+        }
+        let decision_root = state
+            .proposer_shuffling_decision_root_at_epoch(epoch, block_root, spec)
+            .unwrap();
+        let proposers = chain
+            .with_proposer_cache::<_, crate::BeaconChainError>(
+                decision_root,
+                epoch,
+                |proposers| {
+                    slots()
+                        .map(|slot| proposers.get_slot::<E>(slot).map(|p| p.index))
+                        .collect::<Result<Vec<_>, _>>()
+                },
+                || Ok((state_root, state.clone())),
+            )
+            .unwrap();
+        assert_eq!(
+            proposers,
+            state.get_beacon_proposer_indices(epoch, spec).unwrap()
+        );
+    }
 }
 
 fn genesis_harness() -> (H, Vec<xmss::XmssSecretKey>) {
@@ -816,7 +902,7 @@ async fn block_production_across_the_upgrade() {
     spec.orbit_size = 16;
 
     let keys = (1..=VALIDATORS as u8)
-        .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=31).unwrap())
+        .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=63).unwrap())
         .collect::<Vec<_>>();
     let vrf_root = compute_vrf_proof_root(&vrf_proof(fork_slot), fork_slot).unwrap();
     let mut state = H::builder(E::default())
@@ -916,6 +1002,37 @@ async fn block_production_across_the_upgrade() {
     store.state_cache.lock().delete_state(&state_root);
     let mut loaded = store.get_hot_state(&state_root, false).unwrap().unwrap();
     assert_eq!(loaded.canonical_root().unwrap(), state_root);
+    // Nor its committees, which the upgrade draws again.
+    for relative_epoch in [RelativeEpoch::Previous, RelativeEpoch::Current] {
+        assert_eq!(
+            loaded.committee_cache(relative_epoch).unwrap(),
+            state.committee_cache(relative_epoch).unwrap()
+        );
+    }
+    assert_shared_caches(&harness, head.beacon_block_root, state);
+    // A block of the second Izar epoch has votes of the first. Its parent state is loaded.
+    let secret_key = |name: &PublicKeyBytes| {
+        let has_name =
+            |key: &&_| xmss_deposit_pubkey(&xmss::XmssSecretKey::public_key(key)) == *name;
+        keys.iter().find(has_name).unwrap()
+    };
+    let second_epoch_slot = (fork_epoch + 1).start_slot(E::slots_per_epoch());
+    for slot in (state.slot().as_u64() + 1..second_epoch_slot.as_u64()).map(Slot::new) {
+        attest(&harness, secret_key, slot);
+    }
+    let cached_roots = store.state_cache.lock().state_roots();
+    for cached_root in cached_roots {
+        store.state_cache.lock().delete_state(&cached_root);
+    }
+    Box::pin(make_and_import(&harness, &keys, second_epoch_slot)).await;
+    let block = harness.chain.head_beacon_block();
+    assert!(
+        block
+            .message()
+            .body()
+            .attestations()
+            .any(|attestation| attestation.data().target.epoch == fork_epoch)
+    );
     for (index, validator) in state.validators().iter().enumerate() {
         assert_eq!(
             loaded.get_validator_index(&validator.pubkey).unwrap(),

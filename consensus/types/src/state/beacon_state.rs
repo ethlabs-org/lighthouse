@@ -4006,6 +4006,12 @@ impl<E: EthSpec> BeaconState<E> {
             }
         }
 
+        // The upgrade to Izar draws the committees again, so an Izar state shares none with a state
+        // from before it.
+        if self.fork_name_unchecked().izar_enabled() != base.fork_name_unchecked().izar_enabled() {
+            return Ok(());
+        }
+
         // Use committee caches from `base` if they are relevant.
         let epochs = [
             self.previous_epoch(),
