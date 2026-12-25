@@ -120,6 +120,13 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         if self.pubkeys.len() < state.validators().len() {
             let finalized_epoch = state.finalized_checkpoint().epoch;
 
+            // The upgrade to Izar assigns the public keys of the registry. Two branches that split
+            // before it can assign different ones, also to a validator that was finalized before
+            // it, so import no key until the upgrade itself is finalized.
+            if state.fork_name_unchecked().izar_enabled() && finalized_epoch < state.fork().epoch {
+                return Ok(vec![]);
+            }
+
             // Import every new validator up to and including the last one with a finalized
             // activation eligibility epoch. The validators before it are in the finalized registry
             // too, even if they are not eligible themselves (e.g. a deposit of less than 32 ETH).
@@ -1183,6 +1190,74 @@ mod test {
         let cache_from_disk =
             ValidatorPubkeyCache::<T>::load_from_store(victim.chain.store.clone()).unwrap();
         assert_eq!(cache_from_disk.get(new_index), Some(&keypair_b.pk));
+    }
+
+    /// Validator 32 was finalized shortly before the upgrade to Izar and registered a key that only
+    /// counts on branch A. On branch B the next validator has that key.
+    #[test]
+    fn keys_are_not_imported_until_the_izar_upgrade_is_finalized() {
+        use types::{MinimalEthSpec, VrfRoot, XmssPublicKey, xmss_deposit_pubkey};
+        type M = MinimalEthSpec;
+        type MinimalT = EphemeralHarnessType<M>;
+
+        let spec = types::ForkName::Izar.make_genesis_spec(M::default_spec());
+        let store = Arc::new(
+            HotColdDB::open_ephemeral(<_>::default(), Arc::new(M::default_spec())).unwrap(),
+        );
+        let mut cache = ValidatorPubkeyCache::<MinimalT> {
+            pubkeys: vec![],
+            indices: HashMap::new(),
+            pubkey_bytes: vec![],
+            _phantom: PhantomData,
+        };
+        let keypairs = types::test_utils::generate_deterministic_keypairs(32);
+        let bls_keys = keypairs.iter().map(|k| k.pk.compress()).collect();
+        store
+            .do_atomically_with_block_and_blobs_cache(cache.import(bls_keys).unwrap())
+            .unwrap();
+
+        // An Izar state with these keys after those of the first 32 validators.
+        let fork_epoch = Epoch::new(10);
+        let izar_state = |finalized_epoch, last_keys: &[u8]| {
+            let mut state = BeaconState::<M>::from_ssz_bytes(
+                &types::test_utils::izar::empty_izar_state_bytes(),
+                &spec,
+            )
+            .unwrap();
+            state.fork_mut().epoch = fork_epoch;
+            state.finalized_checkpoint_mut().epoch = finalized_epoch;
+            for key in (100..132).chain(last_keys.iter().copied()) {
+                let index = state
+                    .add_izar_validator_to_registry(
+                        &XmssPublicKey::from([key; 40]),
+                        VrfRoot::ZERO,
+                        Hash256::ZERO,
+                        32_000_000_000,
+                        &spec,
+                    )
+                    .unwrap();
+                let validator = state.get_validator_mut(index).unwrap();
+                validator.activation_eligibility_epoch = fork_epoch - 2;
+            }
+            state
+        };
+        let (registered, derived) = (1, 2);
+        let state_a = izar_state(fork_epoch - 2, &[registered]);
+        assert!(cache.import_new_pubkeys(&state_a).unwrap().is_empty());
+        assert_eq!(cache.len(), 32);
+
+        // Branch B is finalized. It has the key at another index.
+        let state_b = izar_state(fork_epoch, &[derived, registered]);
+        let ops = cache.import_new_pubkeys(&state_b).unwrap();
+        store.do_atomically_with_block_and_blobs_cache(ops).unwrap();
+        let cache_from_disk = ValidatorPubkeyCache::<MinimalT>::load_from_store(store).unwrap();
+        for cache in [&cache, &cache_from_disk] {
+            for (index, key) in [(32, derived), (33, registered)] {
+                let pubkey = xmss_deposit_pubkey(&XmssPublicKey::from([key; 40]));
+                assert_eq!(cache.get_index(&pubkey), Some(index));
+                assert_eq!(cache.get_pubkey_bytes(index), Some(&pubkey));
+            }
+        }
     }
 
     /// A validator that an XMSS public key names is known by that name and by its index, in
