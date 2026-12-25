@@ -58,6 +58,7 @@ use crate::data_column_verification::GossipDataColumnError;
 use crate::execution_payload::{
     NotifyExecutionLayer, PayloadNotifier, validate_execution_payload_for_gossip,
 };
+use crate::izar_head_state::with_izar_head_state;
 use crate::kzg_utils::blobs_to_data_column_sidecars;
 use crate::observed_block_producers::SeenBlock;
 use crate::payload_envelope_verification::EnvelopeError;
@@ -364,7 +365,8 @@ pub enum BlockError {
     EnvelopeError(Box<EnvelopeError>),
 }
 
-/// The XMSS public key of the validator at `validator_index`, as the head state has it.
+/// The XMSS public key of the validator at `validator_index`, as the head state has it, or as the
+/// upgrade to Izar gives it to the validator if the head block is from before the upgrade.
 ///
 /// Gossip verification checks the signatures of Izar messages against the head state, as the
 /// spec does. A validator that another branch created is not seen until that branch is the
@@ -373,14 +375,20 @@ pub(crate) fn head_xmss_pubkey<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     validator_index: u64,
 ) -> Result<XmssPublicKey, BlockError> {
-    let head = chain.canonical_head.cached_head();
-    let state = &head.snapshot.beacon_state;
-    if validator_index as usize >= state.validators().len() {
-        return Err(BlockError::UnknownValidator(validator_index));
-    }
-    state
-        .get_validator_xmss_pubkey(validator_index as usize)
-        .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))
+    with_izar_head_state(
+        &chain.canonical_head,
+        &chain.store,
+        chain.builder_onboarding_cache.as_deref(),
+        &chain.spec,
+        |state| {
+            if validator_index as usize >= state.validators().len() {
+                return Err(BlockError::UnknownValidator(validator_index));
+            }
+            state
+                .get_validator_xmss_pubkey(validator_index as usize)
+                .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))
+        },
+    )?
 }
 
 /// Wraps the `BlockError` with the root of the block being computed to avoid

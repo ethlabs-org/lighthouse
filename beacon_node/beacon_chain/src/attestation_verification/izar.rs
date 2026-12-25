@@ -12,6 +12,7 @@
 //! is the same key.
 
 use super::{Error, VerifiedAttestation, verify_unaggregated_attestation_data};
+use crate::izar_head_state::with_izar_head_state;
 use crate::{BeaconChain, BeaconChainError, BeaconChainTypes, metrics};
 use ssz::ProgressiveBitList;
 use ssz_types::BitVector;
@@ -155,9 +156,14 @@ impl<T: BeaconChainTypes> VerifiedSingleAttestationIzar<T> {
         }
 
         // [REJECT] The signature is valid for the key of the attester.
-        let xmss_pubkey = head_state
-            .get_validator_xmss_pubkey(attester_index as usize)
-            .map_err(BeaconChainError::from)?;
+        let xmss_pubkey = with_izar_head_state(
+            &chain.canonical_head,
+            &chain.store,
+            chain.builder_onboarding_cache.as_deref(),
+            &chain.spec,
+            |state| state.get_validator_xmss_pubkey(attester_index as usize),
+        )?
+        .map_err(BeaconChainError::from)?;
         let domain = chain.spec.get_domain(
             data.target.epoch,
             Domain::BeaconAttester,

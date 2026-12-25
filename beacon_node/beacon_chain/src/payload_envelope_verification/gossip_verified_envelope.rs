@@ -19,6 +19,7 @@ use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, BeaconStore, ServerSentEventHandler,
     beacon_proposer_cache::{self, BeaconProposerCache},
     canonical_head::CanonicalHead,
+    izar_head_state::with_izar_head_state,
     observed_execution_payloads::ObservedExecutionPayloads,
     payload_envelope_verification::{
         EnvelopeError, EnvelopeProcessingSnapshot, EnvelopeSource, build_new_payload_request,
@@ -598,12 +599,18 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 // [Modified in Izar] The envelope carries the XMSS signature of the proposer,
                 // checked against the key that it registered, as the head state has it.
                 SignedExecutionPayloadEnvelope::Izar(signed_envelope) => {
-                    let head = ctx.canonical_head.cached_head();
-                    let head_state = &head.snapshot.beacon_state;
-                    if proposer_index as usize >= head_state.validators().len() {
-                        return Err(EnvelopeError::UnknownValidator { proposer_index });
-                    }
-                    let pubkey = head_state.get_validator_xmss_pubkey(proposer_index as usize)?;
+                    let pubkey = with_izar_head_state(
+                        ctx.canonical_head,
+                        ctx.store,
+                        ctx.builder_onboarding_cache,
+                        ctx.spec,
+                        |state| {
+                            if proposer_index as usize >= state.validators().len() {
+                                return Err(EnvelopeError::UnknownValidator { proposer_index });
+                            }
+                            Ok(state.get_validator_xmss_pubkey(proposer_index as usize)?)
+                        },
+                    )??;
                     signed_envelope.verify_signature(
                         &pubkey,
                         &fork,

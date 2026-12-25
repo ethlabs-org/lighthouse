@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, BeaconStore, CanonicalHead,
     beacon_proposer_cache::{BeaconProposerCache, with_proposer_cache},
+    izar_head_state::with_izar_head_state,
     proposer_preferences_verification::{
         ProposerPreferencesError, proposer_preference_cache::GossipVerifiedProposerPreferenceCache,
     },
@@ -294,12 +295,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         {
             return Err(ProposerPreferencesError::BadSignature);
         }
-        let head = ctx.canonical_head.cached_head();
-        let key = head
-            .snapshot
-            .beacon_state
-            .get_validator_xmss_pubkey(validator_index as usize)
-            .map_err(|_| ProposerPreferencesError::BadSignature)?;
+        let key = with_izar_head_state(
+            ctx.canonical_head,
+            ctx.store,
+            ctx.builder_onboarding_cache,
+            ctx.spec,
+            |state| state.get_validator_xmss_pubkey(validator_index as usize),
+        )?
+        .map_err(|_| ProposerPreferencesError::BadSignature)?;
         if !signed.verify_signature::<T::EthSpec>(
             &key,
             &fork,

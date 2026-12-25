@@ -1,21 +1,22 @@
 use super::*;
 use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType, HARNESS_GENESIS_TIME};
+use bls::PublicKeyBytes;
 use state_processing::per_epoch_processing::izar::initialize_attesting_sets;
 use types::{
     Domain, ForkName, MinimalEthSpec, SignedRoot, compute_vrf_proof_root,
-    test_utils::izar::empty_izar_state_bytes, xmss_sign,
+    test_utils::izar::empty_izar_state_bytes, xmss_deposit_pubkey, xmss_sign,
 };
 type E = MinimalEthSpec;
 type H = BeaconChainHarness<EphemeralHarnessType<E>>;
 
-/// Commit to deterministic leaves for the first 16 slots and use zero sibling roots above them.
+/// Commit to deterministic leaves for the first 256 slots and use zero sibling roots above them.
 fn vrf_proof(slot: Slot) -> VrfProof {
     use types::{Bytes40, compute_vrf_leaf, hash_vrf_nodes};
-    let mut layer = (0..16)
+    let mut layer = (0..256)
         .map(|i| compute_vrf_leaf(&Bytes40::ZERO, i))
         .collect::<Vec<_>>();
     let mut proof = VrfProof::default();
-    for level in 0..4 {
+    for level in 0..8 {
         proof[level + 1] = layer[(slot.as_usize() >> level) ^ 1];
         layer = layer
             .as_chunks::<2>()
@@ -795,5 +796,130 @@ async fn orbit_telemetry_observes_native_packing_and_verification() {
             3
         };
         assert_eq!(counts.generated, expected, "{event}");
+    }
+}
+
+/// A chain that starts at Heze with BLS keys crosses the upgrade: the first Izar blocks build on
+/// Heze payloads and are signed with the XMSS keys that the validators registered.
+#[tokio::test]
+async fn block_production_across_the_upgrade() {
+    use types::{Epoch, ValidatorPqRegistration};
+    const VALIDATORS: usize = 32;
+    /// The last validator does not register, so the upgrade exits it.
+    const REGISTERED: usize = VALIDATORS - 1;
+
+    let fork_epoch = Epoch::new(1);
+    let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
+    let mut spec = ForkName::Heze.make_genesis_spec(E::default_spec());
+    spec.izar_fork_epoch = Some(fork_epoch);
+    spec.core_size = 16;
+    spec.orbit_size = 16;
+
+    let keys = (1..=VALIDATORS as u8)
+        .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=31).unwrap())
+        .collect::<Vec<_>>();
+    let vrf_root = compute_vrf_proof_root(&vrf_proof(fork_slot), fork_slot).unwrap();
+    let mut state = H::builder(E::default())
+        .spec(spec.clone().into())
+        .deterministic_keypairs(VALIDATORS)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build()
+        .get_current_state();
+    for (index, key) in keys.iter().enumerate().take(REGISTERED) {
+        let mut pq_data = key.public_key().as_bytes().to_vec();
+        pq_data.extend_from_slice(vrf_root.as_slice());
+        state
+            .validator_pq_registrations_mut()
+            .unwrap()
+            .push(ValidatorPqRegistration {
+                validator_index: index as u64,
+                pq_data: ssz_types::FixedVector::new(pq_data).unwrap(),
+                target_index: index as u64,
+                sweep_threshold: 0,
+                slot: Slot::new(0),
+            })
+            .unwrap();
+    }
+
+    let harness = H::builder(E::default())
+        .spec(spec.into())
+        .deterministic_keypairs(VALIDATORS)
+        .node_custody_type(crate::custody_context::NodeCustodyType::Supernode)
+        // Store the state of each epoch as a diff, as with 32 slots per epoch.
+        .store_config(store::StoreConfig {
+            hierarchy_config: "3,5".parse().unwrap(),
+            ..Default::default()
+        })
+        .genesis_state_ephemeral_store(state)
+        .mock_execution_layer()
+        .build();
+    harness.advance_slot();
+    let heze_slots = (1..fork_slot.as_u64() - 1)
+        .map(Slot::new)
+        .collect::<Vec<_>>();
+    let all_validators = harness.get_all_validators();
+    let genesis_state = harness.get_current_state();
+    Box::pin(harness.add_attested_blocks_at_slots(genesis_state, &heze_slots, &all_validators))
+        .await;
+
+    // The last Heze block, which arrives by gossip.
+    let slot = fork_slot - 1;
+    harness.set_current_slot(slot);
+    let ((block, _), envelope, _) =
+        Box::pin(harness.make_block_with_envelope(harness.get_current_state(), slot)).await;
+    let block_root = block.canonical_root();
+    Box::pin(harness.chain.verify_block_for_gossip(block.clone()))
+        .await
+        .unwrap();
+    Box::pin(harness.process_block(slot, block_root, (block, None)))
+        .await
+        .unwrap();
+    let state_root = harness.chain.head_beacon_block().state_root();
+    let state = harness.get_current_state();
+    harness
+        .process_envelope(block_root, envelope.unwrap(), &state, state_root)
+        .await;
+    harness.chain.recompute_head_at_current_slot().await;
+    assert!(matches!(harness.get_current_state(), BeaconState::Heze(_)));
+
+    for slot in (fork_slot.as_u64()..fork_slot.as_u64() + 3).map(Slot::new) {
+        // Boxed: the future is large and can overflow the stack in debug builds.
+        Box::pin(make_and_import(&harness, &keys, slot)).await;
+    }
+
+    let head = harness.chain.head_snapshot();
+    let state = &head.beacon_state;
+    assert!(matches!(state, BeaconState::Izar(_)));
+    assert_eq!(state.fork().epoch, fork_epoch);
+    assert_eq!(
+        state.validators().get(REGISTERED).unwrap().exit_epoch,
+        fork_epoch
+    );
+
+    // The finalized state is still a Heze state, and the loaded state must not take its keys.
+    let store = &harness.chain.store;
+    let state_root = head.beacon_block.state_root();
+    let genesis_state_root = harness.chain.genesis_state_root;
+    let mut finalized = store
+        .get_hot_state(&genesis_state_root, false)
+        .unwrap()
+        .unwrap();
+    finalized.build_caches(&harness.spec).unwrap();
+    store
+        .update_finalized_state(
+            genesis_state_root,
+            harness.chain.genesis_block_root,
+            finalized,
+        )
+        .unwrap();
+    store.state_cache.lock().delete_state(&state_root);
+    let mut loaded = store.get_hot_state(&state_root, false).unwrap().unwrap();
+    assert_eq!(loaded.canonical_root().unwrap(), state_root);
+    for (index, validator) in state.validators().iter().enumerate() {
+        assert_eq!(
+            loaded.get_validator_index(&validator.pubkey).unwrap(),
+            Some(index)
+        );
     }
 }

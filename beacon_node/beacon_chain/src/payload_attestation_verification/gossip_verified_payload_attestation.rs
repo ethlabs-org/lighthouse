@@ -1,6 +1,7 @@
 use super::Error;
 use crate::beacon_chain::BeaconStore;
 use crate::canonical_head::CanonicalHead;
+use crate::izar_head_state::with_izar_head_state;
 use crate::observed_attesters::ObservedPayloadAttesters;
 use crate::shuffling_cache::{ShufflingCache, with_cached_shuffling_id};
 use crate::validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache};
@@ -144,16 +145,20 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessageIzar<T> {
 
         // [REJECT] The signature is valid for the key of the validator, as the head state has
         // it.
-        let xmss_pubkey = {
-            let head = ctx.canonical_head.cached_head();
-            let head_state = &head.snapshot.beacon_state;
-            if validator_index as usize >= head_state.validators().len() {
-                return Err(Error::UnknownValidatorIndex(validator_index));
-            }
-            head_state
-                .get_validator_xmss_pubkey(validator_index as usize)
-                .map_err(BeaconChainError::from)?
-        };
+        let xmss_pubkey = with_izar_head_state(
+            ctx.canonical_head,
+            ctx.store,
+            ctx.builder_onboarding_cache,
+            ctx.spec,
+            |state| {
+                if validator_index as usize >= state.validators().len() {
+                    return Err(Error::UnknownValidatorIndex(validator_index));
+                }
+                state
+                    .get_validator_xmss_pubkey(validator_index as usize)
+                    .map_err(|e| BeaconChainError::from(e).into())
+            },
+        )??;
         let epoch = slot.epoch(T::EthSpec::slots_per_epoch());
         let domain = ctx.spec.get_domain(
             epoch,
