@@ -155,7 +155,7 @@ impl ValidatorStore for MockValidatorStore {
         panic!("MockValidatorStore::randao_reveal called without a hook")
     }
 
-    fn set_validator_index(&self, _validator_pubkey: &PublicKeyBytes, _index: u64) {
+    fn set_validator_index(&self, _validator_pubkey: &PublicKeyBytes, _index: Option<u64>) {
         panic!("MockValidatorStore::set_validator_index called without a hook")
     }
 

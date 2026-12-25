@@ -1530,9 +1530,9 @@ impl InitializedValidators {
         self.validators.get(pubkey).and_then(|val| val.index)
     }
 
-    pub fn set_index(&mut self, pubkey: &PublicKeyBytes, index: u64) {
+    pub fn set_index(&mut self, pubkey: &PublicKeyBytes, index: Option<u64>) {
         if let Some(val) = self.validators.get_mut(pubkey) {
-            val.index = Some(index);
+            val.index = index;
         }
     }
 

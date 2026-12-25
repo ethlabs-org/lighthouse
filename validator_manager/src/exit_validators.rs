@@ -448,7 +448,7 @@ mod test {
                     &self.beacon_node.harness.validator_keypairs[index]
                         .pk
                         .compress(),
-                    index as u64,
+                    Some(index as u64),
                 );
             }
 

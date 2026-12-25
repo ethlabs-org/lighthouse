@@ -115,7 +115,7 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
         self.inner.randao_vrf_proof(validator_pubkey, slot).await
     }
 
-    fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: u64) {
+    fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: Option<u64>) {
         self.inner.set_validator_index(validator_pubkey, index)
     }
 

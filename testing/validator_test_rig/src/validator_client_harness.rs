@@ -164,7 +164,7 @@ pub async fn create_validator_store(
     ));
 
     for (i, pubkey) in pubkeys.iter().enumerate() {
-        validator_store.set_validator_index(pubkey, i as u64);
+        validator_store.set_validator_index(pubkey, Some(i as u64));
     }
 
     (validator_store, pubkeys, validator_dir)

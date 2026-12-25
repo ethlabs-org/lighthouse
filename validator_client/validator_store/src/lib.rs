@@ -174,7 +174,8 @@ pub trait ValidatorStore: Send + Sync {
         std::future::ready(Err(Error::IzarNotImplemented))
     }
 
-    fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: u64);
+    /// Set the index of a validator, or forget it if `index` is `None`.
+    fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: Option<u64>);
 
     /// Sign `block` and apply slashing protection. A block of the Izar fork gets an XMSS
     /// signature.

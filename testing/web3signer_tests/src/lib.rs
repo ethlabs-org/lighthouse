@@ -1023,7 +1023,7 @@ mod tests {
         .assert_signatures_match(
             "payload_attestation_message_gloas",
             |pubkey, validator_store| async move {
-                validator_store.set_validator_index(&pubkey, 0);
+                validator_store.set_validator_index(&pubkey, Some(0));
                 let data = PayloadAttestationData {
                     beacon_block_root: Hash256::zero(),
                     slot: gloas_fork_slot,

@@ -538,7 +538,7 @@ impl ApiTester {
         // manually setting validator index in `ValidatorStore`
         self.initialized_validators
             .write()
-            .set_index(&validator.voting_pubkey, 0);
+            .set_index(&validator.voting_pubkey, Some(0));
 
         let expected_exit_epoch = maybe_epoch.unwrap_or_else(|| self.get_current_epoch());
 

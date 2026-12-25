@@ -32,7 +32,7 @@ use std::time::Duration;
 use task_executor::TaskExecutor;
 use tokio::{sync::mpsc::Sender, time::sleep};
 use tracing::{debug, error, info, warn};
-use types::{ChainSpec, Epoch, EthSpec, Hash256, SelectionProof, Slot};
+use types::{ChainSpec, Epoch, EthSpec, Hash256, SelectionProof, Slot, is_legacy_pubkey};
 use validator_metrics::{ATTESTATION_DUTY, get_int_gauge, set_int_gauge};
 use validator_store::{DoppelgangerStatus, Error as ValidatorStoreError, ValidatorStore};
 
@@ -443,6 +443,7 @@ impl<S, T> DutiesServiceBuilder<S, T> {
                 .validator_store
                 .ok_or("Cannot build DutiesService without validator_store")?,
             unknown_validator_next_poll_slots: Default::default(),
+            unsettled_indices: Default::default(),
             slot_clock: self
                 .slot_clock
                 .ok_or("Cannot build DutiesService without slot_clock")?,
@@ -461,6 +462,13 @@ impl<S, T> DutiesServiceBuilder<S, T> {
     }
 }
 
+/// Tracks which validator indices can still change.
+#[derive(Default)]
+pub struct UnsettledIndices {
+    last_checked: Option<Epoch>,
+    settled: HashSet<PublicKeyBytes>,
+}
+
 /// See the module-level documentation.
 pub struct DutiesService<S, T> {
     /// Maps a validator public key to their duties for each epoch.
@@ -476,6 +484,9 @@ pub struct DutiesService<S, T> {
     pub validator_store: Arc<S>,
     /// Maps unknown validator pubkeys to the next slot time when a poll should be conducted again.
     pub unknown_validator_next_poll_slots: RwLock<HashMap<PublicKeyBytes, Slot>>,
+    /// The epoch in which validator indices were last checked, and the validators whose index is
+    /// settled. See `check_unsettled_indices`.
+    pub unsettled_indices: RwLock<UnsettledIndices>,
     /// Tracks the current slot.
     pub slot_clock: T,
     /// Provides HTTP access to remote beacon nodes.
@@ -823,6 +834,90 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
     }
 }
 
+/// Check the known indices of the validators that XMSS public keys name, once per epoch.
+///
+/// Two branches that split around the upgrade to Izar can have the same key at different indices,
+/// so an index is only settled once the finalized state has it. Until then follow the head, and
+/// forget the index of a validator that the head does not have.
+async fn check_unsettled_indices<S: ValidatorStore, T: SlotClock + 'static>(
+    duties_service: &DutiesService<S, T>,
+) -> Result<(), String> {
+    let Some(current_slot) = duties_service.slot_clock.now() else {
+        return Ok(());
+    };
+    let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
+    if duties_service.unsettled_indices.read().last_checked == Some(current_epoch) {
+        return Ok(());
+    }
+
+    let store = &duties_service.validator_store;
+    let mut unsettled = store
+        .voting_pubkeys::<Vec<_>, _>(DoppelgangerStatus::ignored)
+        .into_iter()
+        .filter(|pubkey| store.validator_index(pubkey).is_some())
+        .filter(|pubkey| {
+            let tracker = duties_service.unsettled_indices.read();
+            !tracker.settled.contains(pubkey)
+        })
+        .map(|pubkey| (store.registry_pubkey(&pubkey), pubkey))
+        .filter(|(registry_pubkey, _)| !is_legacy_pubkey(registry_pubkey))
+        .collect::<HashMap<_, _>>();
+
+    for state_id in [StateId::Finalized, StateId::Head] {
+        if unsettled.is_empty() {
+            break;
+        }
+        let ids = unsettled
+            .keys()
+            .map(|pubkey| ValidatorId::PublicKey(*pubkey))
+            .collect::<Vec<_>>();
+        let validators = duties_service
+            .beacon_nodes
+            .first_success(|beacon_node| {
+                let ids = ids.clone();
+                async move {
+                    beacon_node
+                        .post_beacon_states_validators(state_id, Some(ids), None)
+                        .await
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_or_else(Vec::new, |response| response.data);
+        for validator in validators {
+            if let Some(pubkey) = unsettled.remove(&validator.validator.pubkey) {
+                store.set_validator_index(&pubkey, Some(validator.index));
+                if matches!(state_id, StateId::Finalized) {
+                    let mut tracker = duties_service.unsettled_indices.write();
+                    tracker.settled.insert(pubkey);
+                }
+            }
+        }
+    }
+
+    // A head from before the upgrade has none of these keys, which says nothing about them.
+    if !unsettled.is_empty() {
+        let head_fork = duties_service
+            .beacon_nodes
+            .first_success(|beacon_node| async move {
+                beacon_node.get_beacon_states_fork(StateId::Head).await
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if head_fork
+            .is_some_and(|fork| fork.data.current_version == duties_service.spec.izar_fork_version)
+        {
+            for pubkey in unsettled.values() {
+                info!(?pubkey, "Validator is not in the head state");
+                store.set_validator_index(pubkey, None);
+            }
+        }
+    }
+
+    duties_service.unsettled_indices.write().last_checked = Some(current_epoch);
+    Ok(())
+}
+
 /// Iterate through all the voting pubkeys in the `ValidatorStore` and attempt to learn any unknown
 /// validator indices.
 pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
@@ -832,6 +927,10 @@ pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
         &validator_metrics::DUTIES_SERVICE_TIMES,
         &[validator_metrics::UPDATE_INDICES],
     );
+
+    if let Err(error) = check_unsettled_indices(duties_service).await {
+        warn!(%error, "Failed to check validator indices");
+    }
 
     // Collect *all* pubkeys for resolving indices, even those undergoing doppelganger protection.
     //
@@ -905,7 +1004,7 @@ pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
                     );
                     duties_service
                         .validator_store
-                        .set_validator_index(&pubkey, response.data.index);
+                        .set_validator_index(&pubkey, Some(response.data.index));
 
                     duties_service
                         .unknown_validator_next_poll_slots
@@ -2350,6 +2449,92 @@ mod test {
         assert_eq!(closures.1.generated, 1);
         assert_eq!(closures.1.dropped, 0);
         assert!(recorder.shutdown(Duration::from_secs(3)).await);
+    }
+
+    /// Around the upgrade to Izar the key of a late registration can get an index on one branch
+    /// and another one, or none, on the branch that wins.
+    #[tokio::test]
+    async fn an_index_follows_the_head_until_it_is_finalized() {
+        use signing_method::{PqSeeds, PqSigner, PqValidatorIdentity};
+        use types::{Fork, ForkName, Spec, XmssPublicKey, xmss_deposit_pubkey};
+
+        let mut spec = ForkName::Heze.make_genesis_spec(Spec::default_spec());
+        spec.izar_fork_epoch = Some(Epoch::new(1));
+        let mut harness =
+            ValidatorClientHarness::new_with_spec_and_config(2, spec, &Default::default()).await;
+        // Validator 0 did not register before the upgrade. Its new key is loaded.
+        let pubkey = harness.pubkeys[0];
+        let xmss_pubkey = XmssPublicKey::from([7; 40]);
+        let registry_pubkey = xmss_deposit_pubkey(&xmss_pubkey);
+        harness
+            .validator_store
+            .initialized_validators()
+            .write()
+            .set_pq_signer(
+                pubkey,
+                Arc::new(PqSigner::new(
+                    PqValidatorIdentity::new(xmss_pubkey, None),
+                    PqSeeds::new([1; 32].into(), [2; 32].into()),
+                    0..=1,
+                    1,
+                )),
+            )
+            .unwrap();
+        let store = harness.validator_store.clone();
+        let spec = harness.spec.clone();
+        let duties_service = DutiesServiceBuilder::new()
+            .validator_store(store.clone())
+            .slot_clock(harness.slot_clock.clone())
+            .beacon_nodes(harness.beacon_nodes.clone())
+            .executor(harness.test_runtime.task_executor.clone())
+            .spec(spec.clone())
+            .build()
+            .unwrap();
+        let poll_at_epoch = |epoch: u64| {
+            let slot = Epoch::new(epoch).start_slot(Spec::slots_per_epoch());
+            harness.slot_clock.set_slot(slot.as_u64());
+            poll_validator_indices(&duties_service)
+        };
+        let node = &mut harness.mock_beacon_node_1;
+        let izar_fork = Fork {
+            previous_version: spec.heze_fork_version,
+            current_version: spec.izar_fork_version,
+            epoch: Epoch::new(1),
+        };
+        let index = |i: usize| store.validator_index(&harness.pubkeys[i]);
+
+        // Izar has started, and the head is still a Heze block.
+        node.mock_post_beacon_states_validators(StateId::Finalized, &[]);
+        node.mock_post_beacon_states_validators(StateId::Head, &[]);
+        node.mock_get_head_fork(Fork {
+            current_version: spec.heze_fork_version,
+            ..izar_fork
+        });
+        poll_at_epoch(1).await;
+        assert_eq!(index(0), Some(0));
+
+        // The head has the validator of the late registration.
+        node.mock_get_head_fork(izar_fork);
+        node.mock_post_beacon_states_validators(StateId::Head, &[(33, registry_pubkey)]);
+        poll_at_epoch(2).await;
+        assert_eq!(index(0), Some(33));
+
+        // Another branch wins, first without the validator and then with another index for it.
+        node.mock_post_beacon_states_validators(StateId::Head, &[]);
+        poll_at_epoch(3).await;
+        assert_eq!(index(0), None);
+        node.mock_get_beacon_states_validator(34, registry_pubkey);
+        poll_at_epoch(4).await;
+        assert_eq!(index(0), Some(34));
+
+        // Once the index is finalized nothing changes it.
+        node.mock_post_beacon_states_validators(StateId::Finalized, &[(34, registry_pubkey)]);
+        poll_at_epoch(5).await;
+        node.mock_post_beacon_states_validators(StateId::Finalized, &[(35, registry_pubkey)]);
+        poll_at_epoch(6).await;
+        assert_eq!(index(0), Some(34));
+        // A validator without a post-quantum key keeps its index.
+        assert_eq!(index(1), Some(1));
     }
 
     #[test]

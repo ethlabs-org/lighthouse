@@ -10802,6 +10802,7 @@ dependencies = [
  "reqwest 0.12.28",
  "safe_arith",
  "serde",
+ "signing_method",
  "slot_clock",
  "task_executor",
  "tokio",

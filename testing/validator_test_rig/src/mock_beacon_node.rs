@@ -1,6 +1,8 @@
+use bls::PublicKeyBytes;
 use eth2::types::{
     DutiesResponse, GenericResponse, ProduceBlockV4Response, ProposerData, PublishBlockRequest,
-    RootData, SignedExecutionPayloadEnvelopeContents, SubmittedBuilderPreferences, SyncingData,
+    RootData, SignedExecutionPayloadEnvelopeContents, StateId, SubmittedBuilderPreferences,
+    SyncingData, ValidatorData, ValidatorStatus,
 };
 use eth2::{BLOB_DATA_INCLUDED_HEADER, BeaconNodeHttpClient, CONSENSUS_VERSION_HEADER, Timeouts};
 use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -14,11 +16,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::info;
 use types::{
-    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName, Hash256,
+    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, Fork, ForkName, Hash256,
     PayloadAttestationData, PayloadAttestationMessage, PayloadAttestationMessageIzar,
     SignedBlindedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot,
-    SyncCommitteeContribution, SyncCommitteeMessage, SyncDuty,
+    SyncCommitteeContribution, SyncCommitteeMessage, SyncDuty, Validator,
 };
+
+fn validator_data(index: u64, pubkey: PublicKeyBytes) -> ValidatorData {
+    ValidatorData {
+        index,
+        balance: 0,
+        status: ValidatorStatus::ActiveOngoing,
+        validator: Validator {
+            pubkey,
+            ..Validator::default()
+        },
+    }
+}
 
 pub struct MockBeaconNode<E: EthSpec> {
     server: ServerGuard,
@@ -173,6 +187,55 @@ impl<E: EthSpec> MockBeaconNode<E> {
 
         self.server
             .mock("GET", Matcher::Regex(path_pattern.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(&response).unwrap())
+            .create()
+    }
+
+    /// Mocks `POST /eth/v1/beacon/states/{state_id}/validators`, for a state with a validator
+    /// with each of the given indices and public keys.
+    pub fn mock_post_beacon_states_validators(
+        &mut self,
+        state_id: StateId,
+        validators: &[(u64, PublicKeyBytes)],
+    ) -> Mock {
+        let data = validators
+            .iter()
+            .map(|&(index, pubkey)| validator_data(index, pubkey))
+            .collect::<Vec<_>>();
+        let response = GenericResponse::from(data).add_execution_optimistic_finalized(false, false);
+        self.server
+            .mock(
+                "POST",
+                format!("/eth/v1/beacon/states/{state_id}/validators").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(&response).unwrap())
+            .create()
+    }
+
+    /// Mocks `GET /eth/v1/beacon/states/head/validators/{pubkey}`
+    pub fn mock_get_beacon_states_validator(&mut self, index: u64, pubkey: PublicKeyBytes) -> Mock {
+        let response = GenericResponse::from(validator_data(index, pubkey))
+            .add_execution_optimistic_finalized(false, false);
+        self.server
+            .mock(
+                "GET",
+                format!("/eth/v1/beacon/states/head/validators/{pubkey:?}").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(&response).unwrap())
+            .create()
+    }
+
+    /// Mocks `GET /eth/v1/beacon/states/head/fork`
+    pub fn mock_get_head_fork(&mut self, fork: Fork) -> Mock {
+        let response = GenericResponse::from(fork).add_execution_optimistic_finalized(false, false);
+        self.server
+            .mock("GET", "/eth/v1/beacon/states/head/fork")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(serde_json::to_string(&response).unwrap())

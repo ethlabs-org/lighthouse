@@ -143,7 +143,7 @@ async fn harness_without_leaf_counters(
         runtime.task_executor.clone(),
     ));
     for (validator_index, (validator_pubkey, _)) in (0..).zip(&validators) {
-        store.set_validator_index(validator_pubkey, validator_index);
+        store.set_validator_index(validator_pubkey, Some(validator_index));
     }
     Harness {
         store,
@@ -979,7 +979,7 @@ async fn only_a_validator_with_a_checked_key_that_may_sign_signs() {
         .write()
         .set_pq_signer(unregistered, new_signer(5))
         .unwrap();
-    harness.store.set_validator_index(&unregistered, 5);
+    harness.store.set_validator_index(&unregistered, Some(5));
     assert_eq!(
         sign(unregistered).await,
         Err(Error::Slashable(NotSafe::UnregisteredValidator(
