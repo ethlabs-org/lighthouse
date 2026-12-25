@@ -159,6 +159,11 @@ pub enum InvalidAttestation {
     /// The `attestation.data.slot` is not from the same epoch as `data.target.epoch` and therefore
     /// the attestation is invalid.
     BadTargetEpoch { target: Epoch, slot: Slot },
+    /// The target of the attestation is from before the upgrade to Izar, which has started.
+    TargetBeforeIzar {
+        target: Epoch,
+        izar_fork_epoch: Epoch,
+    },
     /// The target root of the attestation points to a block that we have not verified.
     UnknownTargetRoot(Hash256),
     /// The attestation is for an epoch in the future (with respect to the gossip clock disparity).
@@ -1184,6 +1189,16 @@ where
 
         let target = indexed_attestation.data().target;
 
+        // [New in Izar:EIP8558] Attestations with a target before the upgrade are not considered.
+        if let Some(izar_fork_epoch) = self.fc_store.active_izar_fork_epoch()
+            && target.epoch < izar_fork_epoch
+        {
+            return Err(InvalidAttestation::TargetBeforeIzar {
+                target: target.epoch,
+                izar_fork_epoch,
+            });
+        }
+
         if matches!(is_from_block, AttestationFromBlock::False) {
             self.validate_target_epoch_against_current_time(target.epoch)?;
         }
@@ -1569,6 +1584,16 @@ where
             || Ok(unrealized_justified_state_root),
         )?;
 
+        // The upgrade to Izar changes the balances of a justified checkpoint from before it.
+        if self.fc_store.active_izar_fork_epoch() == Some(current_slot.epoch(E::slots_per_epoch()))
+        {
+            let justified_checkpoint = *self.fc_store.justified_checkpoint();
+            let justified_state_root = self.fc_store.justified_state_root();
+            self.fc_store
+                .set_justified_checkpoint(justified_checkpoint, justified_state_root)
+                .map_err(Error::UnableToSetJustifiedCheckpoint)?;
+        }
+
         Ok(())
     }
 
@@ -1592,7 +1617,13 @@ where
             self.fc_store.get_current_slot(),
             &mut self.queued_attestations,
         );
-        for attestation in dequeued.into_values().flatten() {
+        // The votes of the last slot before the upgrade to Izar are dequeued after it.
+        let earliest_target_epoch = self.fc_store.active_izar_fork_epoch().unwrap_or_default();
+        for attestation in dequeued
+            .into_values()
+            .flatten()
+            .filter(|attestation| attestation.target_epoch >= earliest_target_epoch)
+        {
             for validator_index in attestation.attesting_indices.iter() {
                 self.proto_array.process_attestation(
                     *validator_index as usize,

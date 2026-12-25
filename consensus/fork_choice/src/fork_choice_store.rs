@@ -1,7 +1,9 @@
 use proto_array::JustifiedBalances;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
-use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, Checkpoint, EthSpec, Hash256, Slot};
+use types::{
+    AbstractExecPayload, BeaconBlockRef, BeaconState, Checkpoint, Epoch, EthSpec, Hash256, Slot,
+};
 
 /// Approximates the `Store` in "Ethereum 2.0 Phase 0 -- Beacon Chain Fork Choice":
 ///
@@ -32,6 +34,12 @@ pub trait ForkChoiceStore<E: EthSpec>: Sized {
     /// This should only ever be called from within `ForkChoice::on_tick`.
     fn set_current_slot(&mut self, slot: Slot);
 
+    /// Returns the epoch of the upgrade to Izar, once `Self::get_current_slot` has reached it.
+    ///
+    /// From then on votes with a target before that epoch do not count, and the balances of a
+    /// justified checkpoint from before it are those of its state advanced across the upgrade.
+    fn active_izar_fork_epoch(&self) -> Option<Epoch>;
+
     /// Called whenever `ForkChoice::on_block` has verified a block, but not yet added it to fork
     /// choice. Allows the implementer to performing caching or other housekeeping duties.
     fn on_verified_block<Payload: AbstractExecPayload<E>>(
@@ -47,7 +55,8 @@ pub trait ForkChoiceStore<E: EthSpec>: Sized {
     /// Returns the state root of the justified checkpoint.
     fn justified_state_root(&self) -> Hash256;
 
-    /// Returns balances from the `state` identified by `justified_checkpoint.root`.
+    /// Returns balances from the `state` identified by `justified_checkpoint.root`. See also
+    /// `Self::active_izar_fork_epoch`.
     fn justified_balances(&self) -> &JustifiedBalances;
 
     /// Returns the `finalized_checkpoint`.

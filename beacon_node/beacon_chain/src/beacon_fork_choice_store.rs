@@ -11,6 +11,7 @@ use fork_choice::ForkChoiceStore;
 use proto_array::JustifiedBalances;
 use safe_arith::ArithError;
 use ssz_derive::{Decode, Encode};
+use state_processing::state_advance::{Error as StateAdvanceError, complete_state_advance};
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ pub enum Error {
     BeaconStateError(BeaconStateError),
     UnalignedCheckpoint { block_slot: Slot, state_slot: Slot },
     Arith(ArithError),
+    StateAdvance(StateAdvanceError),
 }
 
 impl From<BeaconStateError> for Error {
@@ -223,7 +225,7 @@ where
             .ok_or(Error::MissingState(justified_state_root))?;
 
         let justified_balances = JustifiedBalances::from_justified_state(&justified_state)?;
-        Ok(Self {
+        let mut fc_store = Self {
             store,
             balances_cache: <_>::default(),
             time: persisted.time,
@@ -237,7 +239,14 @@ where
             proposer_boost_root: persisted.proposer_boost_root,
             equivocating_indices: persisted.equivocating_indices,
             _phantom: PhantomData,
-        })
+        };
+        if fc_store
+            .active_izar_fork_epoch()
+            .is_some_and(|izar_fork_epoch| justified_checkpoint.epoch < izar_fork_epoch)
+        {
+            fc_store.set_justified_checkpoint(justified_checkpoint, justified_state_root)?;
+        }
+        Ok(fc_store)
     }
 }
 
@@ -255,6 +264,13 @@ where
 
     fn set_current_slot(&mut self, slot: Slot) {
         self.time = slot
+    }
+
+    fn active_izar_fork_epoch(&self) -> Option<Epoch> {
+        self.store
+            .get_chain_spec()
+            .izar_fork_epoch
+            .filter(|fork_epoch| *fork_epoch <= self.time.epoch(E::slots_per_epoch()))
     }
 
     fn on_verified_block<Payload: AbstractExecPayload<E>>(
@@ -346,10 +362,16 @@ where
         self.justified_checkpoint = checkpoint;
         self.justified_state_root = justified_state_root;
 
-        if let Some(justified_balances) = self.balances_cache.get(
-            self.justified_checkpoint.root,
-            self.justified_checkpoint.epoch,
-        ) {
+        // [New in Izar:EIP8558] The spec's `get_checkpoint_state` advances the state of a checkpoint
+        // from before the upgrade across it.
+        let balances_epoch = checkpoint
+            .epoch
+            .max(self.active_izar_fork_epoch().unwrap_or_default());
+
+        if let Some(justified_balances) = self
+            .balances_cache
+            .get(self.justified_checkpoint.root, balances_epoch)
+        {
             metrics::inc_counter(&metrics::BALANCES_CACHE_HITS);
             self.justified_balances = justified_balances;
         } else {
@@ -357,11 +379,24 @@ where
 
             // Justified state is reasonably useful to cache, it might be finalized soon.
             let update_cache = true;
-            let state = self
+            let mut state = self
                 .store
                 .get_hot_state(&self.justified_state_root, update_cache)
                 .map_err(Error::FailedToReadState)?
                 .ok_or(Error::MissingState(self.justified_state_root))?;
+
+            if state.current_epoch() < balances_epoch {
+                complete_state_advance(
+                    &mut state,
+                    Some(self.justified_state_root),
+                    balances_epoch.start_slot(E::slots_per_epoch()),
+                    None,
+                    self.store.get_chain_spec(),
+                )
+                .map_err(Error::StateAdvance)?;
+                self.balances_cache
+                    .insert(self.justified_checkpoint.root, &state)?;
+            }
 
             self.justified_balances = JustifiedBalances::from_justified_state(&state)?;
         }
@@ -441,5 +476,130 @@ mod tests {
         assert_eq!(cached, expected);
         assert!(!cached.slashed_balances.is_empty());
         assert!(cache.get(block_root, state.current_epoch() + 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod izar_tests {
+    use super::*;
+    use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType};
+    use fork_choice::{AttestationFromBlock, Error as ForkChoiceError, InvalidAttestation};
+    use types::{
+        AttestationData, ForkName, IndexedAttestation, IndexedAttestationIzar, MinimalEthSpec,
+        ValidatorPqRegistration,
+    };
+
+    type E = MinimalEthSpec;
+    type Harness = BeaconChainHarness<EphemeralHarnessType<E>>;
+    const VALIDATORS: usize = 32;
+
+    /// While the justified checkpoint is from before the upgrade to Izar, the votes of the core of
+    /// its upgraded state count, and no vote with a target before the upgrade.
+    #[tokio::test]
+    async fn the_core_decides_the_head_from_the_upgrade_to_izar_on() {
+        let fork_epoch = Epoch::new(1);
+        let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
+        let mut spec = ForkName::Heze.make_genesis_spec(E::default_spec());
+        spec.izar_fork_epoch = Some(fork_epoch);
+        spec.core_size = 16;
+        spec.orbit_size = 16;
+        let spec = Arc::new(spec);
+        let builder = || {
+            Harness::builder(E::default())
+                .spec(spec.clone())
+                .deterministic_keypairs(VALIDATORS)
+        };
+        let mut genesis_state = builder()
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .build()
+            .get_current_state();
+        for index in 0..VALIDATORS {
+            genesis_state
+                .validator_pq_registrations_mut()
+                .unwrap()
+                .push(ValidatorPqRegistration {
+                    validator_index: index as u64,
+                    pq_data: ssz_types::FixedVector::new(vec![index as u8 + 1; 80]).unwrap(),
+                    target_index: index as u64,
+                    sweep_threshold: 0,
+                    slot: Slot::new(0),
+                })
+                .unwrap();
+        }
+        let harness = builder()
+            .genesis_state_ephemeral_store(genesis_state.clone())
+            .mock_execution_layer()
+            .build();
+
+        // Two Heze blocks compete at the last slot before the upgrade.
+        let slot = fork_slot - 1;
+        harness.set_current_slot(slot);
+        let mut heads = vec![];
+        for _ in 0..2 {
+            let (block, _) = harness.make_block(genesis_state.clone(), slot).await;
+            heads.push(block.0.canonical_root());
+            harness.process_block_result(block).await.unwrap();
+        }
+        let mut upgraded = genesis_state;
+        complete_state_advance(&mut upgraded, None, fork_slot, None, &spec).unwrap();
+        let attesting_set = upgraded.get_attesting_set(fork_epoch).unwrap();
+        let (core, orbit): (Vec<u64>, Vec<u64>) =
+            (0..VALIDATORS as u64).partition(|index| attesting_set.is_core(*index));
+        assert_eq!((core.len(), orbit.len()), (16, 16));
+
+        let canonical_head = &harness.chain.canonical_head;
+        let vote = |indices: &[u64], root: Hash256, slot: Slot| {
+            let attestation = IndexedAttestation::Izar(IndexedAttestationIzar {
+                attesting_indices: indices.to_vec().try_into().unwrap(),
+                data: AttestationData {
+                    slot,
+                    beacon_block_root: root,
+                    target: Checkpoint {
+                        epoch: slot.epoch(E::slots_per_epoch()),
+                        root,
+                    },
+                    ..Default::default()
+                },
+                signature: Default::default(),
+            });
+            canonical_head.fork_choice_write_lock().on_attestation(
+                slot + 1,
+                attestation.to_ref(),
+                AttestationFromBlock::True,
+                &spec,
+            )
+        };
+        // Whichever block wins the tie, more validators vote for one and more of the core for the
+        // other.
+        for (i, more_core) in heads.iter().enumerate() {
+            let more_validators = heads[1 - i];
+            let slot = fork_slot + i as u64;
+            harness.set_current_slot(slot + 1);
+            harness.chain.recompute_head_at_current_slot().await;
+            vote(&orbit, more_validators, slot).unwrap();
+            vote(&core[..7], more_validators, slot).unwrap();
+            vote(&core[7..], *more_core, slot).unwrap();
+            harness.chain.recompute_head_at_current_slot().await;
+            assert_eq!(harness.head_block_root(), *more_core);
+        }
+        assert!(matches!(
+            vote(&core, heads[0], fork_slot - 1),
+            Err(ForkChoiceError::InvalidAttestation(
+                InvalidAttestation::TargetBeforeIzar { .. }
+            ))
+        ));
+
+        // A node that restarts weighs votes the same way.
+        let fork_choice = canonical_head.fork_choice_read_lock();
+        let store = fork_choice.fc_store();
+        assert!(store.justified_checkpoint.epoch < fork_epoch);
+        assert_eq!(store.justified_balances.num_active_validators, 16);
+        let restored = BeaconForkChoiceStore::from_persisted(
+            store.to_persisted(),
+            harness.chain.store.clone(),
+        )
+        .unwrap();
+        assert_eq!(restored.justified_balances, store.justified_balances);
     }
 }
