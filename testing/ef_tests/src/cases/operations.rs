@@ -21,6 +21,7 @@ use state_processing::{
         izar::{
             process_execution_payload_bid_izar, process_parent_execution_payload_izar,
             process_proposer_slashings_izar, process_randao_izar,
+            process_validator_pq_registration_requests_izar,
         },
         pq_registrations::{
             process_builder_pq_registration_requests, process_validator_pq_registration_requests,
@@ -968,7 +969,7 @@ impl<E: EthSpec> Operation<E> for ValidatorPqRegistrationRequest {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name == ForkName::Heze
+        fork_name.heze_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -982,7 +983,11 @@ impl<E: EthSpec> Operation<E> for ValidatorPqRegistrationRequest {
         _: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         state.update_pubkey_cache()?;
-        process_validator_pq_registration_requests(state, std::slice::from_ref(self), spec)
+        if state.fork_name_unchecked().izar_enabled() {
+            process_validator_pq_registration_requests_izar(state, std::slice::from_ref(self), spec)
+        } else {
+            process_validator_pq_registration_requests(state, std::slice::from_ref(self), spec)
+        }
     }
 }
 

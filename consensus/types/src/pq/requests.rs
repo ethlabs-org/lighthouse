@@ -7,8 +7,8 @@ use ssz_types::FixedVector;
 use tree_hash_derive::TreeHash;
 use typenum::U80;
 
-/// Registration requests are processed in Heze (EIP-8483). Izar still commits to them, but
-/// does not process them.
+/// A request to register an XMSS public key and a VRF root (EIP-8483). From Izar on only the
+/// owner of a validator that the upgrade exited for having no registration can still make one.
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
 #[context_deserialize(ForkName)]

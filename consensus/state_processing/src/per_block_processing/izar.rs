@@ -1,4 +1,4 @@
-//! Izar operations. Registration requests are only handled before Izar.
+//! Izar operations.
 use super::errors::BlockProcessingError;
 use super::{
     ParentBidFields, finish_parent_execution_payload,
@@ -24,13 +24,17 @@ use ethereum_hashing::hash;
 use int_to_bytes::int_to_bytes4;
 use safe_arith::SafeArith;
 use safe_arith::{ArithError, SafeArithIter};
+use std::collections::HashSet;
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{AbstractExecPayload, BeaconBlockRef, ExecutionRequestsIzar};
 use types::{
     BeaconBlockBodyRef, Domain, Hash256, ProposerSlashingIzar, Slot, VrfProof, is_valid_vrf_proof,
 };
-use types::{BeaconState, BeaconStateError, ChainSpec, EthSpec};
+use types::{
+    BeaconState, BeaconStateError, ChainSpec, EthSpec, PendingDeposit,
+    ValidatorPqRegistrationRequest, XmssPublicKey, compute_legacy_xmss_pubkey, xmss_deposit_pubkey,
+};
 use types::{
     SignedExecutionPayloadBidIzar, XmssSignature, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
@@ -302,6 +306,84 @@ pub fn is_valid_randao_reveal_izar<E: EthSpec>(
     Ok(is_valid_vrf_proof(randao_reveal, slot, vrf_root))
 }
 
+/// The spec's `process_validator_pq_registration_request` of Izar: a validator that the upgrade
+/// exited for having no registration registers by moving its balance to a pending deposit for a
+/// new validator with the requested XMSS public key and sweep threshold. Requests to consolidate
+/// are ignored, and so is one whose threshold is below the effective balance.
+///
+/// The pubkey cache of `state` must be up to date.
+pub fn process_validator_pq_registration_requests_izar<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[ValidatorPqRegistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut pending_pubkeys = state
+        .pending_deposits()?
+        .iter()
+        .map(|deposit| deposit.pubkey)
+        .collect::<HashSet<_>>();
+    for request in requests {
+        if request.pq_data.iter().take(32).all(|byte| *byte == 0) {
+            continue;
+        }
+        // Only unregistered validators have a legacy public key
+        let legacy_pubkey =
+            xmss_deposit_pubkey(&compute_legacy_xmss_pubkey(&request.validator_pubkey));
+        let Some(validator_index) = state.pubkey_cache().get(&legacy_pubkey) else {
+            continue;
+        };
+        let validator = state.get_validator(validator_index)?;
+        if validator.execution_address != request.source_address || validator.slashed {
+            continue;
+        }
+        let balance = state.get_balance(validator_index)?;
+        if balance < spec.min_activation_balance {
+            continue;
+        }
+
+        // The sweep could otherwise withdraw stake without delay
+        if u64::from(request.sweep_threshold).safe_mul(spec.effective_balance_increment)?
+            < validator.effective_balance
+        {
+            continue;
+        }
+
+        // Validators must have different public keys
+        let (xmss_pubkey, vrf_root) = request.pq_data.split_at(40);
+        let deposit_pubkey = xmss_deposit_pubkey(&XmssPublicKey::from(
+            <[u8; 40]>::try_from(xmss_pubkey)
+                .map_err(|_| BeaconStateError::InvalidPqRegistration)?,
+        ));
+        if state.pubkey_cache().get(&deposit_pubkey).is_some()
+            || !pending_pubkeys.insert(deposit_pubkey)
+        {
+            continue;
+        }
+
+        let mut withdrawal_credentials = [0u8; 32];
+        withdrawal_credentials[0] = spec.compounding_withdrawal_prefix_byte;
+        withdrawal_credentials[1..3].copy_from_slice(&request.sweep_threshold.to_le_bytes());
+        withdrawal_credentials[12..].copy_from_slice(validator.execution_address.as_slice());
+        let mut signature = [0u8; 96];
+        signature[..40].copy_from_slice(vrf_root);
+
+        *state.get_balance_mut(validator_index)? = 0;
+        let slot = state.slot();
+        state.pending_deposits_mut()?.push(PendingDeposit {
+            pubkey: deposit_pubkey,
+            withdrawal_credentials: Hash256::from(withdrawal_credentials),
+            amount: balance,
+            signature: bls::SignatureBytes::deserialize(&signature)
+                .map_err(|_| BeaconStateError::InvalidPqRegistration)?,
+            slot,
+        })?;
+    }
+    Ok(())
+}
+
 /// The spec's `process_execution_payload_bid` of Izar.
 ///
 /// A self-build carries the empty XMSS signature. The bid of a builder is verified against
@@ -375,7 +457,7 @@ pub fn process_parent_execution_payload_izar<E: EthSpec, Payload: AbstractExecPa
 /// The spec's `apply_parent_execution_payload` of Izar: settles the builder payment of the
 /// parent, processes the execution requests of its payload, and marks the payload available.
 ///
-/// Deposit, builder deposit and PQ registration requests are not processed. The requests
+/// Deposit, builder deposit and builder PQ registration requests are not processed. The requests
 /// that name a validator or a builder do so by `XMSS_DEPOSIT_PREFIX` and its XMSS public key,
 /// which is what the `pubkey` of its record holds, see `process_operations`.
 pub fn apply_parent_execution_payload_izar<E: EthSpec>(
@@ -399,6 +481,11 @@ pub fn apply_parent_execution_payload_izar<E: EthSpec>(
     process_consolidation_requests(state, &requests.consolidations, spec)?;
     // [Modified in Izar] Builder deposit requests are not processed
     process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    process_validator_pq_registration_requests_izar(
+        state,
+        &requests.validator_pq_registrations,
+        spec,
+    )?;
     finish_parent_execution_payload(state, &parent_bid)
 }
 
@@ -640,6 +727,48 @@ mod tests {
         *state.slot_mut() = types::Epoch::new(epoch).start_slot(E::slots_per_epoch());
         state.set_total_active_balance(state.current_epoch(), 64 * ETH, &spec);
         (state, spec)
+    }
+
+    #[test]
+    fn a_registration_ignored_for_its_threshold_leaves_its_key_free() {
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let mut state = BeaconState::<E>::from_ssz_bytes(&empty_izar_state_bytes(), &spec).unwrap();
+        let bls_pubkey = bls::PublicKeyBytes::deserialize(&[0x99; 48]).unwrap();
+        let mut credentials = Hash256::ZERO;
+        credentials[12..].fill(1);
+        state
+            .add_izar_validator_to_registry(
+                &compute_legacy_xmss_pubkey(&bls_pubkey),
+                VrfRoot::ZERO,
+                credentials,
+                32 * ETH,
+                &spec,
+            )
+            .unwrap();
+        state.update_pubkey_cache().unwrap();
+        let request = |sweep_threshold| ValidatorPqRegistrationRequest {
+            source_address: Address::repeat_byte(1),
+            validator_pubkey: bls_pubkey,
+            pq_data: ssz_types::FixedVector::new(vec![0x33; 80]).unwrap(),
+            sweep_threshold,
+        };
+        // Unset, then below the effective balance, then above it
+        process_validator_pq_registration_requests_izar(
+            &mut state,
+            &[request(0), request(31), request(40)],
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(state.get_balance(0).unwrap(), 0);
+        let deposits = state.pending_deposits().unwrap();
+        assert_eq!(deposits.len(), 1);
+        let deposit = deposits.get(0).unwrap();
+        assert_eq!(
+            deposit.pubkey,
+            xmss_deposit_pubkey(&XmssPublicKey::from([0x33; 40]))
+        );
+        assert_eq!(deposit.withdrawal_credentials[1..3], [40, 0]);
+        assert_eq!(deposit.amount, 32 * ETH);
     }
 
     #[test]
