@@ -339,6 +339,9 @@ pub fn process_validator_pq_registration_requests_izar<E: EthSpec>(
         if validator.execution_address != request.source_address || validator.slashed {
             continue;
         }
+        if state.current_epoch() >= validator.withdrawable_epoch {
+            continue;
+        }
         let balance = state.get_balance(validator_index)?;
         if balance < spec.min_activation_balance {
             continue;
@@ -769,6 +772,47 @@ mod tests {
         );
         assert_eq!(deposit.withdrawal_credentials[1..3], [40, 0]);
         assert_eq!(deposit.amount, 32 * ETH);
+    }
+
+    #[test]
+    fn a_registration_of_a_withdrawable_validator_is_ignored() {
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let bls_pubkey = bls::PublicKeyBytes::deserialize(&[0x99; 48]).unwrap();
+        let request = ValidatorPqRegistrationRequest {
+            source_address: Address::repeat_byte(1),
+            validator_pubkey: bls_pubkey,
+            pq_data: ssz_types::FixedVector::new(vec![0x33; 80]).unwrap(),
+            sweep_threshold: 40,
+        };
+        for (withdrawable_epoch, counted) in [(5, false), (6, true)] {
+            let mut state =
+                BeaconState::<E>::from_ssz_bytes(&empty_izar_state_bytes(), &spec).unwrap();
+            *state.slot_mut() = types::Epoch::new(5).start_slot(E::slots_per_epoch());
+            let mut credentials = Hash256::ZERO;
+            credentials[12..].fill(1);
+            let index = state
+                .add_izar_validator_to_registry(
+                    &compute_legacy_xmss_pubkey(&bls_pubkey),
+                    VrfRoot::ZERO,
+                    credentials,
+                    32 * ETH,
+                    &spec,
+                )
+                .unwrap();
+            state.get_validator_mut(index).unwrap().withdrawable_epoch =
+                types::Epoch::new(withdrawable_epoch);
+            state.update_pubkey_cache().unwrap();
+            process_validator_pq_registration_requests_izar(
+                &mut state,
+                std::slice::from_ref(&request),
+                &spec,
+            )
+            .unwrap();
+            assert_eq!(
+                state.pending_deposits().unwrap().len(),
+                usize::from(counted)
+            );
+        }
     }
 
     #[test]
