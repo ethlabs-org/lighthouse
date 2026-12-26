@@ -3,9 +3,9 @@ use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType, HARNESS_GENESI
 use bls::PublicKeyBytes;
 use state_processing::per_epoch_processing::izar::initialize_attesting_sets;
 use types::{
-    Attestation, Domain, ForkName, MinimalEthSpec, SignedRoot, SingleAttestationIzar,
-    compute_vrf_proof_root, test_utils::izar::empty_izar_state_bytes, xmss_deposit_pubkey,
-    xmss_sign,
+    Attestation, Domain, Epoch, ForkName, MinimalEthSpec, SignedRoot, SingleAttestationIzar,
+    ValidatorPqRegistration, compute_vrf_proof_root, test_utils::izar::empty_izar_state_bytes,
+    xmss_deposit_pubkey, xmss_sign,
 };
 type E = MinimalEthSpec;
 mod late_registration;
@@ -889,15 +889,12 @@ async fn orbit_telemetry_observes_native_packing_and_verification() {
 
 const VALIDATORS: usize = 32;
 
-/// A chain that starts at Heze with BLS keys crosses the upgrade: the first Izar blocks build on
-/// Heze payloads and are signed with the XMSS keys that the validators registered.
-#[tokio::test]
-async fn block_production_across_the_upgrade() {
-    use types::{Epoch, ValidatorPqRegistration};
-    /// The last validator does not register, so the upgrade exits it.
-    const REGISTERED: usize = VALIDATORS - 1;
-
-    let fork_epoch = Epoch::new(1);
+/// A chain that starts at Heze with BLS keys, with blocks up to `last_slot`, before the upgrade to
+/// Izar at `fork_epoch`, and the keys that all validators except the last registered.
+async fn heze_chain_before_the_upgrade(
+    fork_epoch: Epoch,
+    last_slot: Slot,
+) -> (H, Vec<xmss::XmssSecretKey>) {
     let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
     let mut spec = ForkName::Heze.make_genesis_spec(E::default_spec());
     spec.izar_fork_epoch = Some(fork_epoch);
@@ -905,7 +902,7 @@ async fn block_production_across_the_upgrade() {
     spec.orbit_size = 16;
 
     let keys = (1..=VALIDATORS as u8)
-        .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=63).unwrap())
+        .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=127).unwrap())
         .collect::<Vec<_>>();
     let vrf_root = compute_vrf_proof_root(&vrf_proof(fork_slot), fork_slot).unwrap();
     let mut state = H::builder(E::default())
@@ -915,7 +912,7 @@ async fn block_production_across_the_upgrade() {
         .mock_execution_layer()
         .build()
         .get_current_state();
-    for (index, key) in keys.iter().enumerate().take(REGISTERED) {
+    for (index, key) in keys.iter().enumerate().take(VALIDATORS - 1) {
         let mut pq_data = key.public_key().as_bytes().to_vec();
         pq_data.extend_from_slice(vrf_root.as_slice());
         state
@@ -944,13 +941,24 @@ async fn block_production_across_the_upgrade() {
         .mock_execution_layer()
         .build();
     harness.advance_slot();
-    let heze_slots = (1..fork_slot.as_u64() - 1)
-        .map(Slot::new)
-        .collect::<Vec<_>>();
+    let heze_slots = (1..=last_slot.as_u64()).map(Slot::new).collect::<Vec<_>>();
     let all_validators = harness.get_all_validators();
     let genesis_state = harness.get_current_state();
     Box::pin(harness.add_attested_blocks_at_slots(genesis_state, &heze_slots, &all_validators))
         .await;
+    (harness, keys)
+}
+
+/// A chain that starts at Heze with BLS keys crosses the upgrade: the first Izar blocks build on
+/// Heze payloads and are signed with the XMSS keys that the validators registered.
+#[tokio::test]
+async fn block_production_across_the_upgrade() {
+    /// The last validator does not register, so the upgrade exits it.
+    const REGISTERED: usize = VALIDATORS - 1;
+
+    let fork_epoch = Epoch::new(1);
+    let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
+    let (harness, keys) = Box::pin(heze_chain_before_the_upgrade(fork_epoch, fork_slot - 2)).await;
 
     // The last Heze block, which arrives by gossip.
     let slot = fork_slot - 1;
@@ -1041,5 +1049,33 @@ async fn block_production_across_the_upgrade() {
             loaded.get_validator_index(&validator.pubkey).unwrap(),
             Some(index)
         );
+    }
+}
+
+/// The last Heze slots have no blocks, and the node has not stored their states either, as after a
+/// restart. The database stays consistent, also when a checkpoint from before the upgrade is
+/// finalized.
+#[tokio::test]
+async fn the_upgrade_after_empty_slots_keeps_the_chain() {
+    let fork_epoch = Epoch::new(4);
+    let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
+    for (empty_slots, is_finalized) in [(1, true), (5, false)] {
+        let last_slot = fork_slot - 1 - empty_slots;
+        let (harness, keys) = Box::pin(heze_chain_before_the_upgrade(fork_epoch, last_slot)).await;
+        let store = &harness.chain.store;
+        let cached_roots = store.state_cache.lock().state_roots();
+        for cached_root in cached_roots {
+            store.state_cache.lock().delete_state(&cached_root);
+        }
+        let finalized_epoch = harness.finalized_checkpoint().epoch;
+
+        for slot in [fork_slot, fork_slot + 1] {
+            Box::pin(make_and_import(&harness, &keys, slot)).await;
+        }
+        let new_finalized_epoch = harness.finalized_checkpoint().epoch;
+        assert_eq!(new_finalized_epoch > finalized_epoch, is_finalized);
+        assert!(new_finalized_epoch < fork_epoch);
+        let result = harness.chain.check_database_invariants().unwrap();
+        assert!(result.is_ok(), "{:?}", result.violations);
     }
 }

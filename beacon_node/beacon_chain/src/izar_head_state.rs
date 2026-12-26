@@ -32,18 +32,21 @@ pub(crate) fn with_izar_head_state<T: BeaconChainTypes, R>(
     };
 
     let _guard = UPGRADE_LOCK.lock();
-    let (state_root, mut state) = store
+    let (mut state_root, mut state) = store
         .get_advanced_hot_state(head.head_block_root(), upgrade_slot, head.head_state_root())?
         .ok_or(BeaconChainError::MissingBeaconState(head.head_state_root()))?;
-    if !state.fork_name_unchecked().izar_enabled() {
+    // Store each state on the way, as block import does: every state in the database needs the one
+    // before it, or pruning takes the first Izar block for one of an abandoned branch.
+    while state.slot() < upgrade_slot {
+        let next_slot = state.slot() + 1;
         complete_state_advance(
             &mut state,
             Some(state_root),
-            upgrade_slot,
+            next_slot,
             builder_onboarding_cache,
             spec,
         )?;
-        let state_root = state.update_tree_hash_cache()?;
+        state_root = state.update_tree_hash_cache()?;
         store.put_state(&state_root, &state)?;
     }
     drop(_guard);
