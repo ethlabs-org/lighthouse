@@ -173,8 +173,24 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     )?;
     let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
     let mut staying = sort_by_core_rank(state, seed, core.iter().copied(), spec)?;
-    let ranked_outsiders = sort_by_core_rank(state, seed, outsiders.into_iter(), spec)?;
     let core_size = spec.core_size as usize;
+    // Balance is the first rank component. Keep every tie at the last seat, and
+    // keep the separate list of all staying validators for the churn calculation.
+    let mut balances = outsiders
+        .iter()
+        .chain(&core)
+        .map(|&index| Ok((state.get_effective_balance(index as usize)?, index)))
+        .collect::<Result<Vec<_>, BeaconStateError>>()?;
+    if core_size > 0 && balances.len() > core_size {
+        let last = balances.len().safe_sub(core_size)?;
+        let (_, &mut (cutoff, _), _) = balances.select_nth_unstable_by_key(last, |&(b, _)| b);
+        balances.retain(|&(balance, _)| balance >= cutoff);
+    }
+    let shortlisted = balances
+        .into_iter()
+        .map(|(_, index)| index)
+        .filter(|i| !in_core(i));
+    let ranked_outsiders = sort_by_core_rank(state, seed, shortlisted, spec)?;
     let mut target = staying
         .iter()
         .chain(ranked_outsiders.iter())
