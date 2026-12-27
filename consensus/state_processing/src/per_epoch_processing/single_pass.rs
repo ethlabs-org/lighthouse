@@ -335,6 +335,11 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     };
     let effective_balances_ctxt = &EffectiveBalancesContext::new(spec)?;
 
+    // [New in Izar] The attesting candidates of the epoch after the next one.
+    let candidates_epoch = next_epoch.safe_add(spec.min_seed_lookahead)?;
+    let collect_candidates = izar_enabled && conf.attesting_set_update;
+    let mut candidates = vec![];
+
     // Iterate over the validators and related fields in one pass.
     let mut validators_iter = validators.iter_cow();
     let mut balances_iter = balances.iter_cow();
@@ -445,6 +450,12 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                 exit_balance_to_consume.as_mut(),
                 spec,
             )?;
+        }
+
+        // After the registry update no step changes who is a candidate. The validators
+        // that deposits add below are not active yet at `candidates_epoch`.
+        if collect_candidates && !validator.slashed && validator.is_active_at(candidates_epoch) {
+            candidates.push(index);
         }
 
         // `process_slashings`
@@ -634,7 +645,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     // [New in Izar] The attesting set of the epoch after the next one, whose committees the PTC
     // window reads.
     if conf.attesting_set_update && izar_enabled {
-        process_attesting_set_update(state, spec)?;
+        process_attesting_set_update(state, &candidates, spec)?;
     }
 
     let lookahead_committee_cache = if conf.ptc_window && fork_name.gloas_enabled() {

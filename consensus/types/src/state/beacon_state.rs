@@ -1389,18 +1389,19 @@ impl<E: EthSpec> BeaconState<E> {
     /// attesting candidates of `epoch` outside of `core` (the part that the spec's
     /// `process_attesting_set_update` and `initialize_attesting_sets` share).
     ///
-    /// `core` is in core rank order.
+    /// `core` is in core rank order. `candidates` are the attesting candidates of `epoch`.
     pub fn compute_attesting_set(
         &self,
         epoch: Epoch,
         core: Vec<u64>,
+        candidates: &[usize],
         spec: &ChainSpec,
     ) -> Result<AttestingSet<E>, BeaconStateError> {
         let mut sorted_core = core.clone();
         sorted_core.sort_unstable();
-        let orbit_candidates = self
-            .get_attesting_candidates(epoch)
-            .into_iter()
+        let orbit_candidates = candidates
+            .iter()
+            .copied()
             .filter(|validator_index| {
                 sorted_core
                     .binary_search(&(*validator_index as u64))

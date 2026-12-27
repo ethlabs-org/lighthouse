@@ -33,13 +33,12 @@ pub type CoreRank = (u64, u64, u64);
 
 /// The spec's `get_core_rank` for the validator at `validator_index`, with `seed` the
 /// `DOMAIN_ORBIT` seed of the epoch that the core is for.
-pub fn get_core_rank<E: EthSpec>(
-    state: &BeaconState<E>,
+pub fn get_core_rank(
     seed: Hash256,
     validator_index: u64,
+    effective_balance: u64,
     spec: &ChainSpec,
 ) -> Result<CoreRank, BeaconStateError> {
-    let effective_balance = state.get_effective_balance(validator_index as usize)?;
     let mut preimage = [0u8; 40];
     preimage[..32].copy_from_slice(seed.as_slice());
     preimage[32..].copy_from_slice(&int_to_bytes8(validator_index));
@@ -62,8 +61,9 @@ fn sort_by_core_rank<E: EthSpec>(
 ) -> Result<Vec<(CoreRank, u64)>, BeaconStateError> {
     let mut ranked = validator_indices
         .map(|validator_index| {
+            let effective_balance = state.get_effective_balance(validator_index as usize)?;
             Ok((
-                get_core_rank(state, seed, validator_index, spec)?,
+                get_core_rank(seed, validator_index, effective_balance, spec)?,
                 validator_index,
             ))
         })
@@ -132,9 +132,12 @@ fn get_core_entry_churn_limit<E: EthSpec>(
 /// left of it is carried only if an entrant is waiting for it, so it stays below
 /// `3 * MAX_EFFECTIVE_BALANCE_IZAR`. During an inactivity leak no validator enters a core
 /// that still has validators: the core keeps its order, and the carried balance is not changed.
+///
+/// `candidates` are the attesting candidates of `epoch`. Their balances come from the epoch cache.
 pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     state: &mut BeaconState<E>,
     epoch: Epoch,
+    candidates: &[usize],
     spec: &ChainSpec,
 ) -> Result<Vec<u64>, BeaconStateError> {
     let previous_core = state.get_attesting_set(epoch.safe_sub(1)?)?.core().to_vec();
@@ -162,30 +165,35 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     let mut sorted_core = core.clone();
     sorted_core.sort_unstable();
     let in_core = |validator_index: &u64| sorted_core.binary_search(validator_index).is_ok();
-    let outsiders = retain_non_exiting(
-        state,
-        state
-            .get_attesting_candidates(epoch)
-            .into_iter()
-            .map(|validator_index| validator_index as u64)
-            .filter(|validator_index| !in_core(validator_index)),
-        spec,
-    )?;
     let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
     let mut staying = sort_by_core_rank(state, seed, core.iter().copied(), spec)?;
-    let ranked_outsiders = sort_by_core_rank(state, seed, outsiders.into_iter(), spec)?;
     let core_size = spec.core_size as usize;
-    let mut target = staying
-        .iter()
-        .chain(ranked_outsiders.iter())
-        .copied()
-        .collect::<Vec<_>>();
+    let mut target = staying.clone();
+    for &index in candidates {
+        let validator_index = index as u64;
+        if !in_core(&validator_index) {
+            let effective_balance = state
+                .epoch_cache()
+                .get_effective_balance(index)
+                .map_err(|_| BeaconStateError::UnknownValidator(index))?;
+            let rank = get_core_rank(seed, validator_index, effective_balance, spec)?;
+            target.push((rank, validator_index));
+        }
+    }
     target.sort_unstable();
-    target.truncate(core_size);
+    // Skip exiting candidates in rank order, which looks up few more than `core_size` of them.
+    let target = target
+        .into_iter()
+        .filter(|(_, validator_index)| {
+            in_core(validator_index)
+                || state
+                    .get_validator(*validator_index as usize)
+                    .is_ok_and(|validator| validator.exit_epoch == spec.far_future_epoch)
+        })
+        .take(core_size);
 
     // Target validators outside the core enter in rank order while the budget lasts.
     let entrants = target
-        .into_iter()
         .filter(|(_, validator_index)| !in_core(validator_index))
         .collect::<Vec<_>>();
     let mut admitted = Vec::new();
@@ -238,14 +246,15 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
 /// committees of the set that it stores.
 pub fn process_attesting_set_update<E: EthSpec>(
     state: &mut BeaconState<E>,
+    candidates: &[usize],
     spec: &ChainSpec,
 ) -> Result<(), Error> {
     let epoch = state
         .current_epoch()
         .safe_add(spec.min_seed_lookahead)?
         .safe_add(1)?;
-    let core = compute_core_indices_and_update_churn(state, epoch, spec)?;
-    let attesting_set = state.compute_attesting_set(epoch, core, spec)?;
+    let core = compute_core_indices_and_update_churn(state, epoch, candidates, spec)?;
+    let attesting_set = state.compute_attesting_set(epoch, core, candidates, spec)?;
     state.set_attesting_set(attesting_set)?;
     Ok(())
 }
@@ -284,7 +293,8 @@ pub fn initialize_attesting_sets<E: EthSpec>(
         .collect::<Vec<_>>();
 
     for epoch in [current_epoch, current_epoch.safe_add(1)?] {
-        let attesting_set = state.compute_attesting_set(epoch, core.clone(), spec)?;
+        let candidates = state.get_attesting_candidates(epoch);
+        let attesting_set = state.compute_attesting_set(epoch, core.clone(), &candidates, spec)?;
         state.set_attesting_set(attesting_set)?;
     }
     Ok(())
@@ -386,9 +396,11 @@ mod tests {
         state.get_validator_mut(1).unwrap().activation_epoch = Epoch::new(2);
         state.get_validator_mut(2).unwrap().slashed = true;
         initialize_attesting_sets(&mut state, &spec).unwrap();
+        crate::epoch_cache::initialize_epoch_cache(&mut state, &spec).unwrap();
         let epoch = Epoch::new(2);
         let compute = |s: &mut BeaconState<E>| {
-            compute_core_indices_and_update_churn(s, epoch, &spec).unwrap()
+            let candidates = s.get_attesting_candidates(epoch);
+            compute_core_indices_and_update_churn(s, epoch, &candidates, &spec).unwrap()
         };
         let carry = 8192 * ETH - 1;
         *state.core_entry_balance_mut().unwrap() = carry;

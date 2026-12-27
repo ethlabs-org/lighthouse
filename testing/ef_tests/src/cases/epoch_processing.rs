@@ -326,7 +326,15 @@ impl<E: EthSpec> EpochTransition<E> for ProposerLookahead {
 
 impl<E: EthSpec> EpochTransition<E> for AttestingSetUpdate {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
-        state_processing::per_epoch_processing::izar::process_attesting_set_update(state, spec)
+        process_epoch_single_pass(
+            state,
+            spec,
+            SinglePassConfig {
+                attesting_set_update: true,
+                ..SinglePassConfig::disable_all()
+            },
+        )
+        .map(|_| ())
     }
 }
 
