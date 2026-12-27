@@ -150,12 +150,13 @@ pub fn upgrade_state_to_izar<E: EthSpec>(
         epoch_cache: <_>::default(),
     });
 
-    initialize_attesting_sets(&mut post, spec)?;
+    let candidates = initialize_attesting_sets(&mut post, spec)?;
 
     // The proposers and committees that Heze computed can include validators that have exited.
     let mut proposer_lookahead = Vec::with_capacity(E::proposer_lookahead_slots());
-    for i in 0..=spec.min_seed_lookahead.as_u64() {
-        let proposers = post.compute_beacon_proposer_indices(epoch.safe_add(i)?, spec)?;
+    for (i, candidates) in candidates.iter().enumerate() {
+        let proposers =
+            post.compute_beacon_proposer_indices_from(epoch.safe_add(i as u64)?, candidates, spec)?;
         proposer_lookahead.extend(proposers.into_iter().map(|index| index as u64));
     }
     *post.proposer_lookahead_mut()? = Vector::new(proposer_lookahead)?;

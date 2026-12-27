@@ -1389,18 +1389,19 @@ impl<E: EthSpec> BeaconState<E> {
     /// attesting candidates of `epoch` outside of `core` (the part that the spec's
     /// `process_attesting_set_update` and `initialize_attesting_sets` share).
     ///
-    /// `core` is in core rank order.
+    /// `core` is in core rank order. `candidates` are the attesting candidates of `epoch`.
     pub fn compute_attesting_set(
         &self,
         epoch: Epoch,
         core: Vec<u64>,
+        candidates: &[usize],
         spec: &ChainSpec,
     ) -> Result<AttestingSet<E>, BeaconStateError> {
         let mut sorted_core = core.clone();
         sorted_core.sort_unstable();
-        let orbit_candidates = self
-            .get_attesting_candidates(epoch)
-            .into_iter()
+        let orbit_candidates = candidates
+            .iter()
+            .copied()
             .filter(|validator_index| {
                 sorted_core
                     .binary_search(&(*validator_index as u64))
@@ -2004,9 +2005,18 @@ impl<E: EthSpec> BeaconState<E> {
             }
             indices
         };
+        self.compute_beacon_proposer_indices_from(epoch, &indices, spec)
+    }
 
+    /// Computes the beacon proposer index for each `slot` in `epoch`, drawn from `candidates`.
+    pub fn compute_beacon_proposer_indices_from(
+        &self,
+        epoch: Epoch,
+        candidates: &[usize],
+        spec: &ChainSpec,
+    ) -> Result<Vec<usize>, BeaconStateError> {
         let preimage = self.get_seed(epoch, Domain::BeaconProposer, spec)?;
-        self.compute_proposer_indices(epoch, preimage.as_slice(), &indices, spec)
+        self.compute_proposer_indices(epoch, preimage.as_slice(), candidates, spec)
     }
 
     /// The validators that proposers of `epoch` are drawn from in Izar: the attesting candidates

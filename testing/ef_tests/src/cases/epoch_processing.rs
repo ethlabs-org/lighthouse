@@ -317,7 +317,11 @@ impl<E: EthSpec> EpochTransition<E> for ParticipationFlagUpdates {
 impl<E: EthSpec> EpochTransition<E> for ProposerLookahead {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
         if state.fork_name_unchecked().fulu_enabled() {
-            process_proposer_lookahead(state, spec)
+            let candidates = state
+                .fork_name_unchecked()
+                .izar_enabled()
+                .then(|| state.get_attesting_candidates(state.current_epoch() + 2));
+            process_proposer_lookahead(state, candidates.as_deref(), spec)
         } else {
             Ok(())
         }
@@ -326,7 +330,12 @@ impl<E: EthSpec> EpochTransition<E> for ProposerLookahead {
 
 impl<E: EthSpec> EpochTransition<E> for AttestingSetUpdate {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
-        state_processing::per_epoch_processing::izar::process_attesting_set_update(state, spec)
+        let candidates = state.get_attesting_candidates(state.current_epoch() + 2);
+        state_processing::per_epoch_processing::izar::process_attesting_set_update(
+            state,
+            &candidates,
+            spec,
+        )
     }
 }
 

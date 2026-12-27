@@ -132,9 +132,12 @@ fn get_core_entry_churn_limit<E: EthSpec>(
 /// left of it is carried only if an entrant is waiting for it, so it stays below
 /// `3 * MAX_EFFECTIVE_BALANCE_IZAR`. During an inactivity leak no validator enters a core
 /// that still has validators: the core keeps its order, and the carried balance is not changed.
+///
+/// `candidates` are the attesting candidates of `epoch`.
 pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     state: &mut BeaconState<E>,
     epoch: Epoch,
+    candidates: &[usize],
     spec: &ChainSpec,
 ) -> Result<Vec<u64>, BeaconStateError> {
     let previous_core = state.get_attesting_set(epoch.safe_sub(1)?)?.core().to_vec();
@@ -164,10 +167,9 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     let in_core = |validator_index: &u64| sorted_core.binary_search(validator_index).is_ok();
     let outsiders = retain_non_exiting(
         state,
-        state
-            .get_attesting_candidates(epoch)
-            .into_iter()
-            .map(|validator_index| validator_index as u64)
+        candidates
+            .iter()
+            .map(|validator_index| *validator_index as u64)
             .filter(|validator_index| !in_core(validator_index)),
         spec,
     )?;
@@ -252,16 +254,20 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
 /// It reads the effective balances and the finality of the epoch that is ending, so it runs
 /// after the effective balance updates, and before `process_ptc_window`, which reads the
 /// committees of the set that it stores.
+///
+/// `candidates` are the attesting candidates of that epoch, read after the effective balance
+/// updates as well.
 pub fn process_attesting_set_update<E: EthSpec>(
     state: &mut BeaconState<E>,
+    candidates: &[usize],
     spec: &ChainSpec,
 ) -> Result<(), Error> {
     let epoch = state
         .current_epoch()
         .safe_add(spec.min_seed_lookahead)?
         .safe_add(1)?;
-    let core = compute_core_indices_and_update_churn(state, epoch, spec)?;
-    let attesting_set = state.compute_attesting_set(epoch, core, spec)?;
+    let core = compute_core_indices_and_update_churn(state, epoch, candidates, spec)?;
+    let attesting_set = state.compute_attesting_set(epoch, core, candidates, spec)?;
     state.set_attesting_set(attesting_set)?;
     Ok(())
 }
@@ -272,10 +278,12 @@ pub fn process_attesting_set_update<E: EthSpec>(
 ///
 /// The core of the current epoch is the best `CORE_SIZE`, by rank, of its candidates that are
 /// not exiting. The next epoch keeps that core. Each epoch has its own orbit.
+///
+/// Returns the attesting candidates of both epochs, which the proposers are drawn from too.
 pub fn initialize_attesting_sets<E: EthSpec>(
     state: &mut BeaconState<E>,
     spec: &ChainSpec,
-) -> Result<(), BeaconStateError> {
+) -> Result<[Vec<usize>; 2], BeaconStateError> {
     let current_epoch = state.current_epoch();
     if current_epoch > E::genesis_epoch() {
         let mut previous_attesting_set = AttestingSet::default();
@@ -283,12 +291,13 @@ pub fn initialize_attesting_sets<E: EthSpec>(
         state.set_attesting_set(previous_attesting_set)?;
     }
 
+    let next_epoch = current_epoch.safe_add(1)?;
+    let candidates = [current_epoch, next_epoch].map(|epoch| state.get_attesting_candidates(epoch));
     let eligible = retain_non_exiting(
         state,
-        state
-            .get_attesting_candidates(current_epoch)
-            .into_iter()
-            .map(|validator_index| validator_index as u64),
+        candidates[0]
+            .iter()
+            .map(|validator_index| *validator_index as u64),
         spec,
     )?;
     let seed = state.get_seed(current_epoch, Domain::Orbit, spec)?;
@@ -299,11 +308,11 @@ pub fn initialize_attesting_sets<E: EthSpec>(
         .map(|(_, validator_index)| validator_index)
         .collect::<Vec<_>>();
 
-    for epoch in [current_epoch, current_epoch.safe_add(1)?] {
-        let attesting_set = state.compute_attesting_set(epoch, core.clone(), spec)?;
+    for (epoch, candidates) in [current_epoch, next_epoch].into_iter().zip(&candidates) {
+        let attesting_set = state.compute_attesting_set(epoch, core.clone(), candidates, spec)?;
         state.set_attesting_set(attesting_set)?;
     }
-    Ok(())
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -404,7 +413,8 @@ mod tests {
         initialize_attesting_sets(&mut state, &spec).unwrap();
         let epoch = Epoch::new(2);
         let compute = |s: &mut BeaconState<E>| {
-            compute_core_indices_and_update_churn(s, epoch, &spec).unwrap()
+            let candidates = s.get_attesting_candidates(epoch);
+            compute_core_indices_and_update_churn(s, epoch, &candidates, &spec).unwrap()
         };
         let carry = 8192 * ETH - 1;
         *state.core_entry_balance_mut().unwrap() = carry;

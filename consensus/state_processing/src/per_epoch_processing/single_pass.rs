@@ -627,14 +627,30 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             next_epoch_cache.into_epoch_cache(next_epoch_activation_queue, spec)?;
     }
 
+    // [New in Izar] The proposers, the core and the orbit of the epoch after the next one are all
+    // drawn from the same candidates. Nothing between here and the last use changes the registry.
+    let candidates = if izar_enabled && (conf.proposer_lookahead || conf.attesting_set_update) {
+        Some(
+            state.get_attesting_candidates(
+                current_epoch
+                    .safe_add(spec.min_seed_lookahead)?
+                    .safe_add(1)?,
+            ),
+        )
+    } else {
+        None
+    };
+
     if conf.proposer_lookahead && fork_name.fulu_enabled() {
-        process_proposer_lookahead(state, spec)?;
+        process_proposer_lookahead(state, candidates.as_deref(), spec)?;
     }
 
     // [New in Izar] The attesting set of the epoch after the next one, whose committees the PTC
     // window reads.
-    if conf.attesting_set_update && izar_enabled {
-        process_attesting_set_update(state, spec)?;
+    if conf.attesting_set_update
+        && let Some(candidates) = &candidates
+    {
+        process_attesting_set_update(state, candidates, spec)?;
     }
 
     let lookahead_committee_cache = if conf.ptc_window && fork_name.gloas_enabled() {
@@ -650,8 +666,10 @@ pub fn process_epoch_single_pass<E: EthSpec>(
 }
 
 // TOOO(EIP-7917): use balances cache
+/// `candidates` are the validators to draw from, if the caller has them already.
 pub fn process_proposer_lookahead<E: EthSpec>(
     state: &mut BeaconState<E>,
+    candidates: Option<&[usize]>,
     spec: &ChainSpec,
 ) -> Result<(), Error> {
     let mut lookahead = state.proposer_lookahead()?.clone().to_vec();
@@ -663,7 +681,12 @@ pub fn process_proposer_lookahead<E: EthSpec>(
         .current_epoch()
         .safe_add(spec.min_seed_lookahead.as_u64())?
         .safe_add(1)?;
-    let last_epoch_proposers = state.get_beacon_proposer_indices(next_epoch, spec)?;
+    let last_epoch_proposers = match candidates {
+        Some(candidates) => {
+            state.compute_beacon_proposer_indices_from(next_epoch, candidates, spec)?
+        }
+        None => state.get_beacon_proposer_indices(next_epoch, spec)?,
+    };
 
     // Fill in the last epoch with new proposer indices
     let last_epoch_start = E::proposer_lookahead_slots().safe_sub(E::slots_per_epoch() as usize)?;
