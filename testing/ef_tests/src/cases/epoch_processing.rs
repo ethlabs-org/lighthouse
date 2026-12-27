@@ -14,7 +14,7 @@ use state_processing::per_epoch_processing::effective_balance_updates::{
 };
 use state_processing::per_epoch_processing::process_epoch;
 use state_processing::per_epoch_processing::single_pass::{
-    SinglePassConfig, process_epoch_single_pass, process_proposer_lookahead, process_ptc_window,
+    SinglePassConfig, process_epoch_single_pass, process_ptc_window,
 };
 use state_processing::per_epoch_processing::{
     altair, base,
@@ -317,7 +317,15 @@ impl<E: EthSpec> EpochTransition<E> for ParticipationFlagUpdates {
 impl<E: EthSpec> EpochTransition<E> for ProposerLookahead {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
         if state.fork_name_unchecked().fulu_enabled() {
-            process_proposer_lookahead(state, spec)
+            process_epoch_single_pass(
+                state,
+                spec,
+                SinglePassConfig {
+                    proposer_lookahead: true,
+                    ..SinglePassConfig::disable_all()
+                },
+            )
+            .map(|_| ())
         } else {
             Ok(())
         }

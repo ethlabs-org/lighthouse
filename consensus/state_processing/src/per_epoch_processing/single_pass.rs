@@ -20,9 +20,9 @@ use tracing::instrument;
 use typenum::Unsigned;
 use types::{
     ActivationQueue, AttestingSet, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec,
-    Checkpoint, CommitteeCache, CountedParticipation, DepositData, Epoch, EthSpec, ExitCache,
-    ForkName, ParticipationFlags, PendingDeposit, ProgressiveBalancesCache, RelativeEpoch,
-    Validator,
+    Checkpoint, CommitteeCache, CountedParticipation, DepositData, Domain, Epoch, EthSpec,
+    ExitCache, ForkName, ParticipationFlags, PendingDeposit, ProgressiveBalancesCache,
+    RelativeEpoch, Validator,
     consts::altair::{
         NUM_FLAG_INDICES, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
     },
@@ -337,7 +337,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
 
     // [New in Izar] The attesting candidates of the epoch after the next one.
     let candidates_epoch = next_epoch.safe_add(spec.min_seed_lookahead)?;
-    let collect_candidates = izar_enabled && conf.attesting_set_update;
+    let collect_candidates = izar_enabled && (conf.attesting_set_update || conf.proposer_lookahead);
     let mut candidates = vec![];
 
     // Iterate over the validators and related fields in one pass.
@@ -639,7 +639,8 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     }
 
     if conf.proposer_lookahead && fork_name.fulu_enabled() {
-        process_proposer_lookahead(state, spec)?;
+        let candidates = izar_enabled.then_some(candidates.as_slice());
+        process_proposer_lookahead(state, candidates, spec)?;
     }
 
     // [New in Izar] The attesting set of the epoch after the next one, whose committees the PTC
@@ -661,8 +662,10 @@ pub fn process_epoch_single_pass<E: EthSpec>(
 }
 
 // TOOO(EIP-7917): use balances cache
+/// `candidates` are the attesting candidates of the new last epoch, from Izar on.
 pub fn process_proposer_lookahead<E: EthSpec>(
     state: &mut BeaconState<E>,
+    candidates: Option<&[usize]>,
     spec: &ChainSpec,
 ) -> Result<(), Error> {
     let mut lookahead = state.proposer_lookahead()?.clone().to_vec();
@@ -674,7 +677,12 @@ pub fn process_proposer_lookahead<E: EthSpec>(
         .current_epoch()
         .safe_add(spec.min_seed_lookahead.as_u64())?
         .safe_add(1)?;
-    let last_epoch_proposers = state.get_beacon_proposer_indices(next_epoch, spec)?;
+    let last_epoch_proposers = if let Some(candidates) = candidates {
+        let seed = state.get_seed(next_epoch, Domain::BeaconProposer, spec)?;
+        state.compute_proposer_indices(next_epoch, seed.as_slice(), candidates, spec)?
+    } else {
+        state.get_beacon_proposer_indices(next_epoch, spec)?
+    };
 
     // Fill in the last epoch with new proposer indices
     let last_epoch_start = E::proposer_lookahead_slots().safe_sub(E::slots_per_epoch() as usize)?;

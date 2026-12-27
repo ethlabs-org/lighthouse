@@ -1696,7 +1696,7 @@ impl<E: EthSpec> BeaconState<E> {
     }
 
     // Vec is just much easier to work with here
-    fn compute_proposer_indices(
+    pub fn compute_proposer_indices(
         &self,
         epoch: Epoch,
         seed: &[u8],
