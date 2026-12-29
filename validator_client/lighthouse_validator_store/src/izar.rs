@@ -330,10 +330,27 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         &self,
         counter_start: Option<LeafIndex>,
     ) -> Result<IzarLeafCounters, Error> {
-        let signers = self.validators.read().pq_signers();
+        let mut signers = self.validators.read().pq_signers();
+        // In the order of the validators' names, so that every start checks and logs the keys
+        // in the same order.
+        signers.sort_by_key(|(validator, _)| validator.serialize());
         let slashing_protection = &self.slashing_protection;
         let counters = slashing_protection
             .with_transaction(|txn| {
+                // Every key first, before any counter changes: a key that this database records
+                // as signing for another validator does not start.
+                for (validator, signer) in &signers {
+                    let xmss_public_key = signer.xmss_public_key();
+                    if let Some(recorded_validator) = slashing_protection
+                        .xmss_key_signed_for_other_validator(txn, &xmss_public_key, validator)?
+                    {
+                        return Err(NotSafe::XmssKeySignedForOtherValidator {
+                            xmss_public_key,
+                            recorded_validator,
+                            validator: *validator,
+                        });
+                    }
+                }
                 let mut counters = IzarLeafCounters::default();
                 for (_, signer) in &signers {
                     let xmss_public_key = signer.xmss_public_key();
@@ -351,7 +368,30 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 }
                 Ok::<_, NotSafe>(counters)
             })
-            .map_err(Error::Slashable)?;
+            .map_err(|e| {
+                if let NotSafe::XmssKeySignedForOtherValidator {
+                    xmss_public_key,
+                    recorded_validator,
+                    validator,
+                } = &e
+                {
+                    crit!(
+                        %xmss_public_key,
+                        %recorded_validator,
+                        %validator,
+                        "The slashing protection database records this XMSS key as signing for \
+                         recorded_validator, and it would now sign for validator. The client does \
+                         not start: the votes and blocks recorded under recorded_validator are \
+                         not checked for validator. On the same network, start with the \
+                         configuration that matches recorded_validator. If no configuration \
+                         matches, don't start this key, and don't use a new database on the same \
+                         network. For a new network with the same keys, use a new database and \
+                         set --xmss-leaf-counter-start above every leaf that any of this \
+                         client's Izar keys has used"
+                    );
+                }
+                Error::Slashable(e)
+            })?;
         if counters.not_started > 0 {
             crit!(
                 keys = counters.not_started,

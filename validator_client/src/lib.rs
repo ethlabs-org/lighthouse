@@ -519,7 +519,25 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         if config.izar_key_package.is_some() {
             let counters = validator_store
                 .start_izar_leaf_counters(config.xmss_leaf_counter_start)
-                .map_err(|e| format!("Unable to initialize XMSS counters: {e:?}"))?;
+                .map_err(|e| match e {
+                    lighthouse_validator_store::Error::Slashable(
+                        slashing_protection::NotSafe::XmssKeySignedForOtherValidator {
+                            xmss_public_key,
+                            recorded_validator,
+                            validator,
+                        },
+                    ) => format!(
+                        "The slashing protection database records XMSS key {xmss_public_key} as \
+                         signing for validator {recorded_validator}, and it would now sign for \
+                         validator {validator}. On the same network, start with the configuration \
+                         that matches the recorded validator. If no configuration matches, don't \
+                         start this key, and don't use a new database on the same network. For a \
+                         new network with the same keys, use a new database and set \
+                         --xmss-leaf-counter-start above every leaf that any of this client's \
+                         Izar keys has used."
+                    ),
+                    e => format!("Unable to initialize XMSS counters: {e:?}"),
+                })?;
             if counters.not_started != 0 {
                 return Err(format!(
                     "Missing durable XMSS counters for {} validators. Restore the correct slashing database or supply a known unused leaf range.",
