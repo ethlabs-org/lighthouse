@@ -24,7 +24,7 @@ use bls::PublicKeyBytes;
 use rusqlite::Error as SQLError;
 use std::fmt::Display;
 use std::io::{Error as IOError, ErrorKind};
-use types::Hash256;
+use types::{Hash256, XmssPublicKey};
 
 /// The filename within the `validators` directory that contains the slashing protection DB.
 pub const SLASHING_PROTECTION_FILENAME: &str = "slashing_protection.sqlite";
@@ -46,6 +46,14 @@ pub enum NotSafe {
     /// The XMSS key has no leaf counter: this database has no record of the key, and was not
     /// told where its counter starts. The key may have signed before, so it does not sign.
     XmssLeafCounterNotStarted,
+    /// This database records the XMSS key as having signed for `recorded_validator`, another
+    /// validator than `validator`, which it would sign for now. The votes and blocks recorded
+    /// under the first are not checked for the second, so the key does not sign for it.
+    XmssKeySignedForOtherValidator {
+        xmss_public_key: XmssPublicKey,
+        recorded_validator: String,
+        validator: PublicKeyBytes,
+    },
     PermissionsError,
     IOError(ErrorKind),
     SQLError(String),
