@@ -1254,3 +1254,136 @@ async fn a_validator_keeps_signing_across_the_izar_upgrade() {
         &attestation.signature
     ));
 }
+
+/// A store over the slashing protection database in `dir`, as a client started again with
+/// `validators` finds it.
+async fn store_over(
+    dir: &std::path::Path,
+    validators: &[(PublicKeyBytes, Arc<PqSigner>)],
+    runtime: &TestRuntime,
+) -> Store {
+    let mut initialized_validators = InitializedValidators::from_definitions(
+        ValidatorDefinitions::open_or_create(dir).unwrap(),
+        dir.into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let slashing_protection =
+        SlashingDatabase::open_or_create(&dir.join("slashing.sqlite")).unwrap();
+    for (validator_pubkey, signer) in validators {
+        initialized_validators
+            .set_pq_signer(*validator_pubkey, signer.clone())
+            .unwrap();
+        slashing_protection
+            .register_validator(*validator_pubkey)
+            .unwrap();
+    }
+    let store = Store::new(
+        initialized_validators,
+        slashing_protection,
+        GENESIS_VALIDATORS_ROOT,
+        Arc::new(izar_spec()),
+        None,
+        slot_clock_at(CURRENT_SLOT),
+        &Config::default(),
+        runtime.task_executor.clone(),
+    );
+    for (validator_index, (validator_pubkey, _)) in (0..).zip(validators) {
+        store.set_validator_index(validator_pubkey, Some(validator_index));
+    }
+    store
+}
+
+/// A key that the database records as signing for one validator does not start for another:
+/// the votes recorded under the first are not checked for the second. Every key is checked
+/// before any counter changes: a clean key checked before the refused one does not let the
+/// client start, and its counter is not raised.
+#[tokio::test]
+async fn a_key_recorded_under_another_validator_does_not_start() {
+    let dir = tempdir().unwrap();
+    let runtime = TestRuntime::default();
+    // The keys are checked in the order of the validators' names, so `clean` comes first.
+    let (clean, first, second) = (
+        registered_validator(1),
+        registered_validator(2),
+        registered_validator(3),
+    );
+    let (clean_signer, signer) = (new_signer(3), new_signer(1));
+    let vote = payload_attestation_data(Slot::new(CURRENT_SLOT));
+    let other_vote = PayloadAttestationData {
+        payload_present: !vote.payload_present,
+        ..vote.clone()
+    };
+
+    let store = store_over(
+        dir.path(),
+        &[(clean, clean_signer.clone()), (first, signer.clone())],
+        &runtime,
+    )
+    .await;
+    store.start_izar_leaf_counters(Some(FIRST_LEAF)).unwrap();
+    for validator in [clean, first] {
+        let signed = store
+            .sign_izar_payload_attestation(validator, vote.clone())
+            .await
+            .unwrap();
+        assert_eq!(signed.signature.leaf_index(), FIRST_LEAF);
+    }
+    drop(store);
+
+    // Under another name the key is refused, with or without a counter start, also when the
+    // clean key is checked first.
+    let refused = Err(Error::Slashable(NotSafe::XmssKeySignedForOtherValidator {
+        xmss_public_key: signer.xmss_public_key(),
+        recorded_validator: first.as_hex_string(),
+        validator: second,
+    }));
+    let store = store_over(
+        dir.path(),
+        &[(clean, clean_signer.clone()), (second, signer.clone())],
+        &runtime,
+    )
+    .await;
+    assert_eq!(
+        store.start_izar_leaf_counters(Some(FIRST_LEAF + 100)),
+        refused
+    );
+    assert_eq!(store.start_izar_leaf_counters(None), refused);
+    drop(store);
+
+    // The refusals raised no counter: started again under their own names, both keys go on from
+    // the next leaf, also after a restart.
+    for _ in 0..2 {
+        let store = store_over(
+            dir.path(),
+            &[(clean, clean_signer.clone()), (first, signer.clone())],
+            &runtime,
+        )
+        .await;
+        assert_eq!(
+            store.start_izar_leaf_counters(None),
+            Ok(IzarLeafCounters {
+                started: 2,
+                not_started: 0
+            })
+        );
+        for validator in [clean, first] {
+            let signed = store
+                .sign_izar_payload_attestation(validator, other_vote.clone())
+                .await
+                .unwrap();
+            assert_eq!(signed.signature.leaf_index(), FIRST_LEAF + 1);
+        }
+    }
+
+    // A key without records starts under any name, beside the refused one's database.
+    let store = store_over(dir.path(), &[(second, new_signer(2))], &runtime).await;
+    assert_eq!(
+        store.start_izar_leaf_counters(Some(FIRST_LEAF)),
+        Ok(IzarLeafCounters {
+            started: 1,
+            not_started: 0
+        })
+    );
+}

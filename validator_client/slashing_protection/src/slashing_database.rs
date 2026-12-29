@@ -407,6 +407,31 @@ impl SlashingDatabase {
         )?)
     }
 
+    /// A validator other than `validator_pubkey` that this database records the XMSS key
+    /// `xmss_public_key` as having signed for, as its public key in hex, if there is one. The
+    /// votes and blocks of a key are checked against the history of the validator they were
+    /// recorded under, so a key that signed for that validator must not sign for another.
+    pub fn xmss_key_signed_for_other_validator(
+        &self,
+        txn: &Transaction,
+        xmss_public_key: &XmssPublicKey,
+        validator_pubkey: &PublicKeyBytes,
+    ) -> Result<Option<String>, NotSafe> {
+        Ok(txn
+            .query_row(
+                "SELECT validators.public_key FROM signed_leaves
+                 JOIN validators ON validators.id = signed_leaves.validator_id
+                 WHERE signed_leaves.xmss_public_key = ?1 AND validators.public_key != ?2
+                 LIMIT 1",
+                params![
+                    xmss_public_key.as_bytes().as_slice(),
+                    validator_pubkey.as_hex_string()
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
     /// The leaf at which the XMSS key `xmss_public_key` signs `signing_root` for the validator
     /// `validator_pubkey`: the leaf counter of the key (the spec's `get_next_xmss_leaf_index`).
     ///
