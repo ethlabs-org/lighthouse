@@ -490,7 +490,14 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
     }
 
     /// Returns whether the node should attempt reconstruction at a given epoch.
+    ///
+    /// From Gloas on it never does. If KZG commitments stop being binding, columns that pass their
+    /// proofs can come from different data, and what is rebuilt from them can be wrong. A node with
+    /// all columns waits for each of them and requests missing ones, like any sampling node.
     pub fn should_attempt_reconstruction(&self, epoch: Epoch) -> bool {
+        if self.spec.fork_name_at_epoch(epoch).gloas_enabled() {
+            return false;
+        }
         // performing reconstruction is not necessary if sampling column count is exactly 50%,
         // because the node doesn't need the remaining columns.
         self.num_of_data_columns_to_sample(epoch) > min_columns_for_reconstruction::<T::EthSpec>()

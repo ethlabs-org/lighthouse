@@ -3981,3 +3981,61 @@ async fn test_blocks_by_head_unknown_root() {
         other => panic!("expected SendErrorResponse, got {:?}", other),
     }
 }
+
+/// Imports the next block of a Gloas rig, whose payload then still lacks its columns.
+async fn import_next_gloas_block(rig: &TestRig) -> Hash256 {
+    use beacon_chain::{AvailabilityProcessingStatus, NotifyExecutionLayer};
+    use types::BlockImportSource;
+
+    let block_root = rig.next_block.canonical_root();
+    let imported = rig
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await;
+    assert_matches!(imported, Ok(AvailabilityProcessingStatus::Imported(..)));
+    rig.recompute_head().await;
+    block_root
+}
+
+/// From Gloas on a node with all columns does not rebuild the last one. It imports the payload when
+/// that column arrives.
+#[tokio::test]
+async fn gloas_payload_waits_for_its_last_column() {
+    if test_spec::<E>().gloas_fork_epoch.is_none() {
+        return;
+    }
+    let mut rig = TestRig::new_supernode(SMALL_CHAIN).await;
+    let block_root = import_next_gloas_block(&rig).await;
+    rig.enqueue_gossip_envelope();
+    rig.assert_event_journal_completes(&[WorkType::GossipExecutionPayload])
+        .await;
+
+    let mut columns = rig.next_block_sampling_columns();
+    let last = columns.pop().expect("a supernode samples all columns");
+    let count = columns.len();
+    for column in columns {
+        rig.enqueue_gossip_data_column(column);
+        rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+            .await;
+    }
+    rig.assert_no_events_for(QUEUED_RECONSTRUCTION_DELAY * 3)
+        .await;
+    let cached = rig
+        .chain
+        .pending_payload_cache
+        .cached_data_column_indexes(&block_root)
+        .expect("the block is cached");
+    assert_eq!(cached.len(), count);
+    assert!(!rig.chain.is_block_data_imported(block_root));
+
+    rig.enqueue_gossip_data_column(last);
+    rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+        .await;
+    assert!(rig.chain.is_block_data_imported(block_root));
+}
