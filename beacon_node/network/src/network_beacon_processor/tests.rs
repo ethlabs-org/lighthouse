@@ -4,6 +4,7 @@
 use crate::{
     network_beacon_processor::{
         ChainSegmentProcessId, DuplicateCache, InvalidBlockStorage, NetworkBeaconProcessor,
+        gossip_methods::PartialGossipOutcome,
     },
     service::NetworkMessage,
     sync::manager::BlockProcessType,
@@ -4090,4 +4091,100 @@ async fn gloas_payload_waits_for_its_last_column() {
     assert_eq!(stored.len(), E::number_of_columns());
     let vote = rig.chain.produce_payload_attestation_data(slot).unwrap();
     assert!(vote.payload_present && vote.blob_data_available);
+}
+
+/// Sends a gossip column, as a full or a partial message, that differs in its first cell from the
+/// full copy the node holds. It is ignored, except that Fulu rejects a full message.
+async fn differing_gossip_column(partial: bool) {
+    let is_gloas = test_spec::<E>().gloas_fork_epoch.is_some();
+    if test_spec::<E>().fulu_fork_epoch.is_none() {
+        return;
+    }
+    let mut rig = TestRig::new_supernode(SMALL_CHAIN).await;
+    let block_root = rig.next_block.canonical_root();
+    // Directly, as a gossip block would bring all columns from the execution client.
+    rig.chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            beacon_chain::NotifyExecutionLayer::Yes,
+            types::BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await
+        .expect("the block is valid");
+    rig.recompute_head().await;
+    let own = rig.next_block_sampling_columns()[5].clone();
+    // The node holds this copy, and the gossip column below is compared with it.
+    rig.chain
+        .process_rpc_custody_columns(vec![own.clone()])
+        .await
+        .expect("the column is valid");
+    let mut differing = own.as_ref().clone();
+    match &mut differing {
+        DataColumnSidecar::Fulu(column) => column.column[0][0] ^= 1,
+        DataColumnSidecar::Gloas(column) => column.column[0][0] ^= 1,
+    }
+    rig.receive_network_messages_with_timeout(Duration::from_secs(1), None)
+        .await;
+
+    if partial {
+        let column = differing.to_partial().expect("the column has cells");
+        let topic = lighthouse_network::types::GossipTopic::new(
+            lighthouse_network::types::GossipKind::DataColumnSidecar(
+                DataColumnSubnetId::from_column_index(*own.index(), &rig.chain.spec),
+            ),
+            lighthouse_network::types::GossipEncoding::SSZSnappy,
+            [0; 4],
+        );
+        let outcome = rig
+            .network_beacon_processor
+            .process_gossip_partial_data_column_sidecar(
+                junk_peer_id(),
+                Box::new(column),
+                Duration::from_secs(0),
+                topic,
+            )
+            .await;
+        assert_matches!(outcome, PartialGossipOutcome::Ignore);
+    } else {
+        rig.enqueue_gossip_data_column(Arc::new(differing));
+    }
+    let messages = rig
+        .receive_network_messages_with_timeout(Duration::from_secs(1), None)
+        .await
+        .unwrap_or_default();
+    if is_gloas {
+        // Not forwarded, not penalized, and not stored.
+        if partial {
+            assert!(messages.is_empty(), "{messages:?}");
+        } else {
+            assert_matches!(
+                messages.as_slice(),
+                [NetworkMessage::ValidationResult {
+                    validation_result: MessageAcceptance::Ignore,
+                    ..
+                }]
+            );
+        }
+        assert_eq!(
+            rig.chain.pending_payload_cache.get_data_columns(block_root),
+            Some(vec![own])
+        );
+    } else {
+        let penalized = messages
+            .iter()
+            .any(|message| matches!(message, NetworkMessage::ReportPeer { .. }));
+        assert_eq!(penalized, !partial);
+    }
+}
+
+#[tokio::test]
+async fn differing_gossip_column_is_ignored_from_gloas_on() {
+    differing_gossip_column(false).await
+}
+
+#[tokio::test]
+async fn differing_partial_gossip_column_is_ignored() {
+    differing_gossip_column(true).await
 }

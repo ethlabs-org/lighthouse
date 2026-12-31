@@ -245,8 +245,8 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
                 .try_filter(|cell_idx, cell, proof| {
                     match cached.cell_matches(cell_idx, cell, proof) {
                         None => Ok(true),
-                        Some(true) => Ok(false),
-                        Some(false) => Err(MissingCellsError::MismatchesCachedColumn),
+                        // The first version of a cell stays, and another one is ignored.
+                        Some(_) => Ok(false),
                     }
                 })
         })
@@ -1039,5 +1039,38 @@ mod data_availability_checker_tests {
         assert_eq!(result.full_columns.len(), 1, "column 0 becomes complete");
         assert_eq!(result.full_columns[0].index(), 0);
         assert!(s.cache.is_column_complete(&s.block_root, 0));
+    }
+
+    /// Another version of a held cell is no error and is not merged. New cells next to it are.
+    #[tokio::test]
+    async fn another_version_of_a_cell_is_ignored() {
+        let s = setup_with(NodeCustodyType::Fullnode, NumBlobs::Number(2));
+        let bid = s.cache.get_bid(&s.block_root).expect("bid");
+        let held = gloas_partial(s.block_root, bid.message.slot, 0, 2, &[0]);
+        s.cache
+            .merge_partial_data_columns(s.block_root, &[held], &bid)
+            .expect("merge");
+
+        let other = gloas_partial(s.block_root, bid.message.slot, 0, 2, &[0, 1]);
+        let mut other = Arc::unwrap_or_clone(other.into_inner());
+        other.sidecar.column[0][0] = 1;
+        let Ok(Some(to_verify)) = s
+            .cache
+            .missing_cells_for_partial_column_sidecar(PartialDataColumnRef::Gloas(&other))
+        else {
+            panic!("only the new cell should be left to verify");
+        };
+        assert_eq!(to_verify.cells_present_bitmap().num_set_bits(), 1);
+        assert!(to_verify.cells_present_bitmap().get(1).unwrap());
+
+        let other = KzgVerifiedCustodyPartialDataColumnGloas::from_cached(Arc::new(other));
+        let (_availability, result) = s
+            .cache
+            .merge_partial_data_columns(s.block_root, &[other], &bid)
+            .expect("merge");
+        assert_eq!(result.added_cells, 1);
+        let columns = s.cache.get_data_columns(s.block_root).expect("entry");
+        let first = Cell::<E>::default();
+        assert_eq!(columns[0].column().iter().next(), Some(&first));
     }
 }

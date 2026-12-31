@@ -860,6 +860,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             "Internal error when verifying column sidecar"
                         );
                     }
+                    // From Gloas on, another version may be valid too if KZG breaks. Ours stays.
+                    GossipDataColumnError::MismatchesCachedColumn
+                        if matches!(*column_sidecar, DataColumnSidecar::Gloas(_)) =>
+                    {
+                        self.propagate_validation_result(
+                            message_id,
+                            peer_id,
+                            MessageAcceptance::Ignore,
+                        );
+                    }
                     GossipDataColumnError::ProposalSignatureInvalid
                     | GossipDataColumnError::UnknownValidator(_)
                     | GossipDataColumnError::ProposerIndexMismatch { .. }
