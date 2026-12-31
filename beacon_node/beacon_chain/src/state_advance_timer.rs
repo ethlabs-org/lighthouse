@@ -394,6 +394,28 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
             )?;
         }
 
+        // At the Gloas fork epoch, nothing has cached the current epoch's attester shuffling
+        // yet: the pre-Gloas states before this advance have no PTCs, so they skipped it (see
+        // below). Prime it from this upgraded state, so that attestation verification at the fork
+        // slot does not upgrade a copy of the head state again on a shuffling cache miss.
+        let current_epoch = state.current_epoch();
+        if beacon_chain.spec.gloas_fork_epoch == Some(current_epoch)
+            && let Some(ptcs) =
+                CachedPTCs::try_from_state(&state, current_epoch, &beacon_chain.spec)?
+        {
+            let shuffling_id =
+                AttestationShufflingId::new(head_block_root, &state, RelativeEpoch::Current)
+                    .map_err(BeaconChainError::from)?;
+            let committee_cache = state
+                .committee_cache(RelativeEpoch::Current)
+                .map_err(BeaconChainError::from)?
+                .clone();
+            beacon_chain
+                .shuffling_cache
+                .write()
+                .insert_committee_cache(shuffling_id, CachedShuffling::new(committee_cache, ptcs));
+        }
+
         // Update the attester cache.
         let shuffling_id =
             AttestationShufflingId::new(head_block_root, &state, RelativeEpoch::Next)
@@ -467,6 +489,68 @@ fn advance_head<T: BeaconChainTypes>(beacon_chain: &Arc<BeaconChain<T>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{BeaconChainHarness, test_spec};
+    use types::{Epoch, ForkName, Spec};
+
+    type E = Spec;
+
+    /// Advancing the head into the Gloas fork epoch must cache that epoch's shuffling with its
+    /// PTCs, so attestation verification at the fork slot finds it instead of upgrading a copy
+    /// of the head state.
+    #[tokio::test]
+    async fn advance_head_primes_gloas_fork_epoch_shuffling() {
+        if !test_spec::<E>()
+            .fork_name_at_epoch(Epoch::new(0))
+            .gloas_enabled()
+        {
+            return;
+        }
+        // Epoch 2, so that the fork epoch's shuffling decision block is not genesis.
+        let gloas_fork_epoch = Epoch::new(2);
+        let fork_slot = gloas_fork_epoch.start_slot(E::slots_per_epoch());
+        let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+        spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+        let harness = BeaconChainHarness::builder(E::default())
+            .spec(Arc::new(spec))
+            .deterministic_keypairs(32)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .build();
+        // The head is the last pre-Gloas block, and the clock is still in its slot.
+        let head_root = harness.extend_to_slot(fork_slot - 1).await;
+
+        // The key that attestation verification uses for fork-epoch attestations on this head.
+        let shuffling_id = harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .get_block(&head_root)
+            .expect("head is in fork choice")
+            .next_epoch_shuffling_id;
+        assert_eq!(shuffling_id.shuffling_epoch, gloas_fork_epoch);
+        assert!(!harness.chain.shuffling_cache.read().contains(&shuffling_id));
+
+        advance_head(&harness.chain).expect("state advance should succeed");
+
+        let cached = harness
+            .chain
+            .shuffling_cache
+            .read()
+            .get_shuffling_if_cached(&shuffling_id)
+            .expect("fork epoch shuffling should be cached");
+        let head_state_root = harness.chain.head_snapshot().beacon_state_root();
+        let (_, advanced_state) = harness
+            .chain
+            .store
+            .get_advanced_hot_state(head_root, fork_slot, head_state_root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced_state.slot(), fork_slot);
+        assert_eq!(
+            cached.ptc_for_slot(fork_slot).unwrap(),
+            advanced_state.get_ptc(fork_slot, &harness.spec).unwrap()
+        );
+    }
 
     #[test]
     fn lock() {

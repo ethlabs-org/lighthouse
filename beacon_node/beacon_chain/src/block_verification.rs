@@ -689,6 +689,7 @@ pub fn signature_verify_chain_segment<T: BeaconChainTypes>(
         .map(|(_, block)| block.slot())
         .unwrap_or_else(|| slot);
 
+    advance_parent_into_block_epoch(&mut parent, slot, chain)?;
     let state = cheap_state_advance_to_obtain_committees::<_, BlockError>(
         &mut parent.pre_state,
         parent.beacon_state_root,
@@ -1210,6 +1211,7 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
 
         let (mut parent, block) = load_parent(block, chain)?;
 
+        advance_parent_into_block_epoch(&mut parent, block.slot(), chain)?;
         let state = cheap_state_advance_to_obtain_committees::<_, BlockError>(
             &mut parent.pre_state,
             parent.beacon_state_root,
@@ -1282,6 +1284,7 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
             load_parent(from.block, chain)?
         };
 
+        advance_parent_into_block_epoch(&mut parent, block.slot(), chain)?;
         let state = cheap_state_advance_to_obtain_committees::<_, BlockError>(
             &mut parent.pre_state,
             parent.beacon_state_root,
@@ -1620,6 +1623,18 @@ impl<T: BeaconChainTypes> ExecutionPendingBlock<T> {
         // It is important to note that we're using a "pre-state" here, one that has potentially
         // been advanced one slot forward from `parent.beacon_block.slot`.
         let mut summaries = vec![];
+
+        // The epoch transition that `advance_parent_into_block_epoch` already ran, if any.
+        if let Some(summary) = parent.pre_state_summary {
+            if let Err(e) = summary.observe_metrics() {
+                error!(
+                    src = "block_verification",
+                    error = ?e,
+                    "Failed to observe epoch summary metrics"
+                );
+            }
+            summaries.push(summary);
+        }
 
         let distance = block.slot().as_u64().saturating_sub(state.slot().as_u64());
         for _ in 0..distance {
@@ -2138,6 +2153,7 @@ fn load_parent<T: BeaconChainTypes, B: AsBlock<T::EthSpec>>(
                 beacon_block_root: root,
                 pre_state: state,
                 beacon_state_root,
+                pre_state_summary: None,
             },
             block,
         ))
@@ -2239,6 +2255,35 @@ pub fn cheap_state_advance_to_obtain_committees<'a, E: EthSpec, Err: BlockBlobEr
 
         Ok(Cow::Owned(state))
     }
+}
+
+/// If `block_slot` starts a new epoch in the slot right after the parent block, and the parent
+/// state is the parent block's unadvanced post-state, run that slot's `per_slot_processing` on
+/// it now, with the parent's state root, exactly as the state transition would. Signature
+/// verification then needs no advanced copy, and the epoch transition (at a fork, also the state
+/// upgrade) runs once when the state advance timer has not prepared an advanced state. Its
+/// summary is kept for the validator monitor.
+fn advance_parent_into_block_epoch<T: BeaconChainTypes>(
+    parent: &mut PreProcessingSnapshot<T::EthSpec>,
+    block_slot: Slot,
+    chain: &BeaconChain<T>,
+) -> Result<(), BlockError> {
+    let Some(state_root) = parent.beacon_state_root else {
+        return Ok(());
+    };
+    if parent.pre_state.slot() + 1 != block_slot
+        || parent.pre_state.current_epoch() == block_slot.epoch(T::EthSpec::slots_per_epoch())
+    {
+        return Ok(());
+    }
+    parent.pre_state_summary = per_slot_processing(
+        &mut parent.pre_state,
+        Some(state_root),
+        GloasVerificationContext::from_cache(chain.builder_onboarding_cache.as_deref()),
+        &chain.spec,
+    )?;
+    parent.beacon_state_root = None;
+    Ok(())
 }
 
 /// Obtains a read-locked `ValidatorPubkeyCache` from the `chain`.
@@ -2346,5 +2391,149 @@ fn write_block<E: EthSpec>(block: &SignedBeaconBlock<E>, root: Hash256) {
                 "Failed to log block"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType, test_spec};
+    use crate::validator_monitor::ValidatorMonitorConfig;
+    use bls::PublicKeyBytes;
+    use fork_choice::PayloadStatus;
+    use types::test_utils::generate_deterministic_keypair;
+    use types::{BlockImportSource, ForkName, Spec};
+
+    type E = Spec;
+
+    const GLOAS_FORK_EPOCH: Epoch = Epoch::new(2);
+    const MONITORED_VALIDATOR: usize = 0;
+
+    /// A Fulu chain up to the last slot before the Gloas fork, with the clock at the fork slot.
+    /// The harness does not run the state advance timer, so no advanced parent state exists.
+    async fn harness_before_gloas_fork() -> BeaconChainHarness<EphemeralHarnessType<E>> {
+        let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+        spec.gloas_fork_epoch = Some(GLOAS_FORK_EPOCH);
+        let harness = BeaconChainHarness::builder(E::default())
+            .spec(Arc::new(spec))
+            .deterministic_keypairs(32)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .validator_monitor_config(ValidatorMonitorConfig {
+                validators: vec![PublicKeyBytes::from(
+                    generate_deterministic_keypair(MONITORED_VALIDATOR).pk,
+                )],
+                ..<_>::default()
+            })
+            .build();
+        let fork_slot = GLOAS_FORK_EPOCH.start_slot(E::slots_per_epoch());
+        harness.extend_to_slot(fork_slot - 1).await;
+        harness.advance_slot();
+        harness
+    }
+
+    /// The first Gloas block, gossip and signature verified on `harness`.
+    async fn verify_first_gloas_block(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    ) -> (Hash256, SignatureVerifiedBlock<EphemeralHarnessType<E>>) {
+        let fork_slot = GLOAS_FORK_EPOCH.start_slot(E::slots_per_epoch());
+        let state = harness.get_current_state();
+        assert_eq!(state.slot(), fork_slot - 1);
+        let ((block, _), _, _) = harness
+            .make_block_with_envelope_on(state, fork_slot, PayloadStatus::Empty)
+            .await;
+        let block_root = block.canonical_root();
+        let gossip_verified = harness
+            .chain
+            .verify_block_for_gossip(block)
+            .await
+            .expect("first Gloas block should pass gossip");
+        let signature_verified =
+            SignatureVerifiedBlock::from_gossip_verified_block(gossip_verified, &harness.chain)
+                .expect("first Gloas block should pass signature verification");
+        (block_root, signature_verified)
+    }
+
+    async fn import(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+        block_root: Hash256,
+        block: SignatureVerifiedBlock<EphemeralHarnessType<E>>,
+    ) {
+        harness
+            .chain
+            .process_block(
+                block_root,
+                block,
+                NotifyExecutionLayer::Yes,
+                BlockImportSource::Gossip,
+                || Ok(()),
+            )
+            .await
+            .expect("first Gloas block should import");
+    }
+
+    fn gloas_tests_enabled() -> bool {
+        test_spec::<E>()
+            .fork_name_at_epoch(Epoch::new(0))
+            .gloas_enabled()
+    }
+
+    /// Without an advanced state from the state advance timer, verifying the first Gloas block
+    /// must upgrade the parent state only once: signature verification advances the parent state
+    /// itself, and that state is the pre-state of the state transition.
+    #[tokio::test]
+    async fn first_gloas_block_reuses_state_advanced_for_signatures() {
+        if !gloas_tests_enabled() {
+            return;
+        }
+        let harness = harness_before_gloas_fork().await;
+        let fork_slot = GLOAS_FORK_EPOCH.start_slot(E::slots_per_epoch());
+        let (block_root, signature_verified) = verify_first_gloas_block(&harness).await;
+
+        let parent = signature_verified
+            .parent
+            .as_ref()
+            .expect("signature verification keeps the parent");
+        assert_eq!(parent.pre_state.slot(), fork_slot);
+        assert!(parent.pre_state.fork_name_unchecked().gloas_enabled());
+        assert_eq!(parent.beacon_state_root, None);
+
+        // The kept pre-state must give the same post-state as the full transition, which block
+        // import checks against the block's state root.
+        import(&harness, block_root, signature_verified).await;
+    }
+
+    /// When signature verification runs the epoch transition, the validator monitor must still
+    /// get that epoch's summary for a monitored validator, as it does when the transition runs
+    /// during import.
+    #[tokio::test]
+    async fn reused_pre_state_reports_epoch_summary_to_validator_monitor() {
+        if !gloas_tests_enabled() {
+            return;
+        }
+        let harness = harness_before_gloas_fork().await;
+        {
+            let state = harness.get_current_state();
+            harness.chain.validator_monitor.write().process_valid_state(
+                state.current_epoch(),
+                &state,
+                &harness.spec,
+            );
+        }
+        // Each epoch summary adds one hit or one miss for an active monitored validator.
+        let reports = || {
+            let monitor = harness.chain.validator_monitor.read();
+            let validator = monitor
+                .get_monitored_validator(MONITORED_VALIDATOR as u64)
+                .expect("validator is monitored");
+            let metrics = validator.metrics.read();
+            metrics.attestation_hits + metrics.attestation_misses
+        };
+        let before = reports();
+
+        let (block_root, signature_verified) = verify_first_gloas_block(&harness).await;
+        import(&harness, block_root, signature_verified).await;
+
+        assert_eq!(reports(), before + 1);
     }
 }
