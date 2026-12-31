@@ -82,6 +82,8 @@ struct TestRig {
     seen_lookups: HashMap<Id, SeenLookup>,
     /// Registry of all requests done by the test
     requests: Vec<(RequestType<E>, Option<SyncRequestId>)>,
+    /// The peer of each request in `requests`
+    request_peers: Vec<PeerId>,
     /// Persistent config on how to complete request
     complete_strategy: SimulateConfig,
     /// Metrics values to allow a reset

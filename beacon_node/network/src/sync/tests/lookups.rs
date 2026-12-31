@@ -358,6 +358,7 @@ impl TestRig {
             penalties: <_>::default(),
             seen_lookups: <_>::default(),
             requests: <_>::default(),
+            request_peers: <_>::default(),
             complete_strategy: <_>::default(),
             initial_block_lookups_metrics: <_>::default(),
             fulu_test_type: test_rig_config.fulu_test_type,
@@ -561,6 +562,7 @@ impl TestRig {
         sync_request_id: Option<SyncRequestId>,
     ) {
         self.requests.push((request.clone(), sync_request_id));
+        self.request_peers.push(peer_id);
 
         if let Some(req_id) = sync_request_id
             && let Some(error) = self.complete_strategy.return_rpc_error.take()
@@ -2257,9 +2259,10 @@ async fn bad_peer_empty_data_response(depth: usize) {
     r.build_chain_and_trigger_last_block(depth).await;
     r.simulate(SimulateConfig::new().return_no_data_once())
         .await;
-    // We register a penalty, retry and complete sync successfully
-    if !r.is_after_gloas() {
-        // TODO(gloas): tip columns have no attributable FULL-child peer here.
+    // We retry and complete sync successfully. From Gloas on, a short answer costs no score.
+    if r.is_after_gloas() {
+        r.assert_no_penalties();
+    } else {
         r.assert_penalties(&["NotEnoughResponsesReturned"]);
     }
     r.assert_successful_lookup_sync();
@@ -2275,9 +2278,10 @@ async fn bad_peer_too_few_data_response(depth: usize) {
     r.build_chain_and_trigger_last_block(depth).await;
     r.simulate(SimulateConfig::new().return_too_few_data_once())
         .await;
-    // We register a penalty, retry and complete sync successfully
-    if !r.is_after_gloas() {
-        // TODO(gloas): tip columns have no attributable FULL-child peer here.
+    // We retry and complete sync successfully. From Gloas on, a short answer costs no score.
+    if r.is_after_gloas() {
+        r.assert_no_penalties();
+    } else {
         r.assert_penalties(&["NotEnoughResponsesReturned"]);
     }
     r.assert_successful_lookup_sync();
@@ -2768,8 +2772,9 @@ async fn executed_envelope_awaiting_data_skips_envelope_download() {
 }
 
 /// A node with all columns lacks only the last one of a payload. After a payload vote or a child block
-/// it requests that column, and then it imports the payload.
-async fn last_column_comes_by_request(child_block: bool) {
+/// it requests that column, and then it imports the payload. With `short_answer` the first peer asked
+/// lacks the column too. It keeps its score, and the column comes from the other peer.
+async fn last_column_comes_by_request(child_block: bool, short_answer: bool) {
     let Some(mut r) = TestRig::new_fulu_peer_test(FuluTestType::WeSupernodeThemSupernode) else {
         return;
     };
@@ -2793,42 +2798,57 @@ async fn last_column_comes_by_request(child_block: bool) {
         "{status:?}"
     );
 
-    let peer_id = r.new_connected_supernode_peer();
-    if child_block {
-        let child = r.block_at_slot(2);
-        r.trigger_unknown_parent_block(peer_id, child);
-    } else {
-        r.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
-            peer_id, block_root,
-        ));
+    let mut config = SimulateConfig::happy_path();
+    let mut peers = vec![r.new_connected_supernode_peer()];
+    if short_answer {
+        config = config.return_no_data_once();
+        peers.push(r.new_connected_supernode_peer());
     }
-    r.simulate(SimulateConfig::happy_path()).await;
+    for peer_id in &peers {
+        if child_block {
+            let child = r.block_at_slot(2);
+            r.trigger_unknown_parent_block(*peer_id, child);
+        } else {
+            r.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+                *peer_id, block_root,
+            ));
+        }
+    }
+    r.simulate(config).await;
 
     assert!(chain.is_block_data_imported(block_root));
     assert!(chain.envelope_is_known_to_fork_choice(&block_root));
-    let requested = r
-        .requests
-        .iter()
-        .filter_map(|(request, _)| match request {
-            RequestType::DataColumnsByRoot(request) => Some(&request.data_column_ids),
-            _ => None,
-        })
-        .flatten()
-        .filter(|id| id.block_root == block_root)
-        .flat_map(|id| id.columns.iter().copied())
-        .collect::<Vec<_>>();
-    assert_eq!(requested, vec![last]);
+    let mut asked = vec![];
+    for ((request, _), peer_id) in r.requests.iter().zip(&r.request_peers) {
+        if let RequestType::DataColumnsByRoot(request) = request {
+            for id in &request.data_column_ids {
+                if id.block_root == block_root {
+                    assert_eq!(id.columns.as_ref(), [last]);
+                    asked.push(*peer_id);
+                }
+            }
+        }
+    }
+    asked.sort_unstable();
+    peers.sort_unstable();
+    assert_eq!(asked, peers);
     r.assert_no_penalties();
 }
 
 #[tokio::test]
 async fn last_column_comes_by_request_after_a_payload_vote() {
-    last_column_comes_by_request(false).await
+    last_column_comes_by_request(false, false).await
 }
 
 #[tokio::test]
 async fn last_column_comes_by_request_after_a_child_block() {
-    last_column_comes_by_request(true).await
+    last_column_comes_by_request(true, false).await
+}
+
+#[tokio::test]
+async fn last_column_comes_from_another_peer_after_a_short_answer() {
+    last_column_comes_by_request(false, true).await;
+    last_column_comes_by_request(true, true).await;
 }
 
 macro_rules! fulu_peer_matrix_tests {
@@ -2888,7 +2908,11 @@ async fn custody_lookup_some_custody_failures(test_type: FuluTestType) {
         config = config.return_no_columns_for_block(block_root);
     }
     r.simulate(config).await;
-    r.assert_penalties_of_type("NotEnoughResponsesReturned");
+    if r.is_after_gloas() {
+        r.assert_no_penalties();
+    } else {
+        r.assert_penalties_of_type("NotEnoughResponsesReturned");
+    }
     r.assert_successful_lookup_sync();
 }
 
@@ -2905,7 +2929,11 @@ async fn custody_lookup_permanent_custody_failures(test_type: FuluTestType) {
         config = config.return_no_columns_for_block(block_root);
     }
     r.simulate(config).await;
-    r.assert_penalties_of_type("NotEnoughResponsesReturned");
+    if r.is_after_gloas() {
+        r.assert_no_penalties();
+    } else {
+        r.assert_penalties_of_type("NotEnoughResponsesReturned");
+    }
     r.assert_failed_lookup_sync();
 }
 

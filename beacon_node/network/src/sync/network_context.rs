@@ -1435,6 +1435,15 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         let resp = self
             .data_columns_by_root_requests
             .on_response(id, rpc_event);
+        // From Gloas on, a short answer costs no score. Nobody rebuilds a column, so an honest peer
+        // can lack one that it was thought to have.
+        if self.fork_context.current_fork_name().gloas_enabled()
+            && let Some(Err(RpcResponseError::VerifyError(
+                LookupVerifyError::NotEnoughResponsesReturned { .. },
+            ))) = &resp
+        {
+            return resp;
+        }
         self.on_rpc_response_result(resp, peer_id)
     }
 
