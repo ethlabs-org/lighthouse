@@ -4003,8 +4003,9 @@ async fn import_next_gloas_block(rig: &TestRig) -> Hash256 {
     block_root
 }
 
-/// From Gloas on a node with all columns does not rebuild the last one. It imports the payload when
-/// that column arrives.
+/// From Gloas on a node with all columns rebuilds, publishes and stores nothing, also when the rebuild
+/// delay has passed with 64 or 127 of 128 columns. The payload is imported and voted present when the
+/// last column arrives. Until then a payload vote makes the node ask for the payload's data.
 #[tokio::test]
 async fn gloas_payload_waits_for_its_last_column() {
     if test_spec::<E>().gloas_fork_epoch.is_none() {
@@ -4012,30 +4013,81 @@ async fn gloas_payload_waits_for_its_last_column() {
     }
     let mut rig = TestRig::new_supernode(SMALL_CHAIN).await;
     let block_root = import_next_gloas_block(&rig).await;
+    let slot = rig.next_block.slot();
     rig.enqueue_gossip_envelope();
     rig.assert_event_journal_completes(&[WorkType::GossipExecutionPayload])
         .await;
+    while rig.network_rx.try_recv().is_ok() {}
 
     let mut columns = rig.next_block_sampling_columns();
+    assert_eq!(columns.len(), E::number_of_columns());
     let last = columns.pop().expect("a supernode samples all columns");
-    let count = columns.len();
-    for column in columns {
-        rig.enqueue_gossip_data_column(column);
+    for (i, column) in columns.iter().enumerate() {
+        rig.enqueue_gossip_data_column(column.clone());
         rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
             .await;
+        let count = i + 1;
+        if count != min_columns_for_reconstruction::<E>() && count != columns.len() {
+            continue;
+        }
+        rig.assert_no_events_for(QUEUED_RECONSTRUCTION_DELAY * 3)
+            .await;
+        let cache = &rig.chain.pending_payload_cache;
+        let cached = cache
+            .cached_data_column_indexes(&block_root)
+            .expect("the block is cached");
+        assert_eq!(cached.len(), count);
+        assert!(!rig.chain.is_block_data_imported(block_root));
+        assert!(!rig.chain.envelope_is_known_to_fork_choice(&block_root));
+        let stored = rig.chain.store.get_data_column_keys(block_root).unwrap();
+        assert_eq!(stored, Vec::<u64>::new());
+        let vote = rig.chain.produce_payload_attestation_data(slot).unwrap();
+        assert_eq!(vote.beacon_block_root, block_root);
+        assert!(!vote.blob_data_available);
     }
-    rig.assert_no_events_for(QUEUED_RECONSTRUCTION_DELAY * 3)
+
+    // The node forwards the columns it got, and publishes no other.
+    let mut partials = HashSet::new();
+    while let Ok(message) = rig.network_rx.try_recv() {
+        match message {
+            NetworkMessage::ValidationResult {
+                validation_result, ..
+            } => assert_matches!(validation_result, MessageAcceptance::Accept),
+            NetworkMessage::PublishPartialColumns { messages } => {
+                partials.extend(messages.into_iter().map(|message| match message {
+                    lighthouse_network::PubsubPartialMessage::DataColumnFulu { column, .. } => {
+                        column.index
+                    }
+                    lighthouse_network::PubsubPartialMessage::DataColumnGloas {
+                        column, ..
+                    } => column.index,
+                }))
+            }
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+    assert_eq!(
+        partials,
+        columns.iter().map(|column| *column.index()).collect()
+    );
+
+    while rig.sync_rx.try_recv().is_ok() {}
+    rig.enqueue_payload_attestation(rig.make_next_block_payload_attestation());
+    rig.assert_event_journal_completes(&[WorkType::GossipPayloadAttestation])
         .await;
-    let cached = rig
-        .chain
-        .pending_payload_cache
-        .cached_data_column_indexes(&block_root)
-        .expect("the block is cached");
-    assert_eq!(cached.len(), count);
-    assert!(!rig.chain.is_block_data_imported(block_root));
+    assert_matches!(
+        rig.sync_rx.try_recv(),
+        Ok(crate::sync::SyncMessage::UnknownPayloadEnvelopeFromAttestation(_, root))
+            if root == block_root
+    );
 
     rig.enqueue_gossip_data_column(last);
     rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
         .await;
     assert!(rig.chain.is_block_data_imported(block_root));
+    assert!(rig.chain.envelope_is_known_to_fork_choice(&block_root));
+    let stored = rig.chain.store.get_data_column_keys(block_root).unwrap();
+    assert_eq!(stored.len(), E::number_of_columns());
+    let vote = rig.chain.produce_payload_attestation_data(slot).unwrap();
+    assert!(vote.payload_present && vote.blob_data_available);
 }

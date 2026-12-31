@@ -2699,14 +2699,8 @@ async fn block_in_da_checker_skips_download_gloas() {
     r.assert_no_block_requests();
 }
 
-#[tokio::test]
-/// An envelope lookup for an envelope that is executed and waiting for its data columns fetches
-/// only the columns, not the envelope.
-async fn executed_envelope_awaiting_data_skips_envelope_download() {
-    let Some(mut r) = TestRig::new_after_gloas() else {
-        return;
-    };
-    r.build_chain(1).await;
+/// Imports the block at slot 1 and executes its envelope, which then waits for its data columns.
+async fn execute_envelope_awaiting_data(r: &mut TestRig) -> Hash256 {
     let block = r.block_at_slot(1);
     let block_root = block.canonical_root();
     r.import_block_to_da_checker(block).await;
@@ -2741,6 +2735,18 @@ async fn executed_envelope_awaiting_data_skips_envelope_download() {
         matches!(status, AvailabilityProcessingStatus::MissingComponents(..)),
         "envelope should wait for data columns, got {status:?}"
     );
+    block_root
+}
+
+#[tokio::test]
+/// An envelope lookup for an envelope that is executed and waiting for its data columns fetches
+/// only the columns, not the envelope.
+async fn executed_envelope_awaiting_data_skips_envelope_download() {
+    let Some(mut r) = TestRig::new_after_gloas() else {
+        return;
+    };
+    r.build_chain(1).await;
+    let block_root = execute_envelope_awaiting_data(&mut r).await;
 
     let peer_id = r.new_connected_supernode_peer();
     r.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
@@ -2759,6 +2765,70 @@ async fn executed_envelope_awaiting_data_skips_envelope_download() {
             .fork_choice_read_lock()
             .is_payload_received(&block_root)
     );
+}
+
+/// A node with all columns lacks only the last one of a payload. After a payload vote or a child block
+/// it requests that column, and then it imports the payload.
+async fn last_column_comes_by_request(child_block: bool) {
+    let Some(mut r) = TestRig::new_fulu_peer_test(FuluTestType::WeSupernodeThemSupernode) else {
+        return;
+    };
+    if !r.is_after_gloas() {
+        return;
+    }
+    r.build_chain(2).await;
+    let block_root = execute_envelope_awaiting_data(&mut r).await;
+    let mut columns = r.network_blocks_by_root[&block_root]
+        .data_columns()
+        .expect("block should have columns");
+    let last = *columns.pop().expect("block should have columns").index();
+    assert_eq!(columns.len() + 1, r.custody_columns().len());
+    let chain = r.harness.chain.clone();
+    let status = chain.process_rpc_custody_columns(columns).await;
+    assert!(
+        matches!(
+            status,
+            Ok(AvailabilityProcessingStatus::MissingComponents(..))
+        ),
+        "{status:?}"
+    );
+
+    let peer_id = r.new_connected_supernode_peer();
+    if child_block {
+        let child = r.block_at_slot(2);
+        r.trigger_unknown_parent_block(peer_id, child);
+    } else {
+        r.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+            peer_id, block_root,
+        ));
+    }
+    r.simulate(SimulateConfig::happy_path()).await;
+
+    assert!(chain.is_block_data_imported(block_root));
+    assert!(chain.envelope_is_known_to_fork_choice(&block_root));
+    let requested = r
+        .requests
+        .iter()
+        .filter_map(|(request, _)| match request {
+            RequestType::DataColumnsByRoot(request) => Some(&request.data_column_ids),
+            _ => None,
+        })
+        .flatten()
+        .filter(|id| id.block_root == block_root)
+        .flat_map(|id| id.columns.iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(requested, vec![last]);
+    r.assert_no_penalties();
+}
+
+#[tokio::test]
+async fn last_column_comes_by_request_after_a_payload_vote() {
+    last_column_comes_by_request(false).await
+}
+
+#[tokio::test]
+async fn last_column_comes_by_request_after_a_child_block() {
+    last_column_comes_by_request(true).await
 }
 
 macro_rules! fulu_peer_matrix_tests {
